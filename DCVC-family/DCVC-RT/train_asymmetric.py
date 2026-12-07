@@ -1,0 +1,754 @@
+# Copyright (c) AsymmetricDCVC Refactoring based on DCVC-RT (Microsoft Corporation).
+# Licensed under the MIT License.
+
+"""Two-Stage Feature Distillation & Rate-Distortion Fine-Tuning for AsymmetricDCVC.
+
+Stage 1 (Feature Alignment Distillation, --stage 1):
+    Loss_KD = MSE(y_student, y_teacher) + 0.1 * MSE(x_hat_student, x_gt)
+
+Stage 2 (End-to-End Rate-Distortion Fine-Tuning, --stage 2):
+    Loss_RD = R(y_hat) + lambda(qp) * MSE(x_hat_refined, x_gt)
+
+Backbone runs with `torch.amp.autocast('cuda', dtype=torch.bfloat16)` while the
+frozen DCVC-RT Entropy Model is strictly kept in `float32`. Only `EdgeEncoder`
+and `RefinementNet` receive gradient updates.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+import queue
+import random
+import threading
+import time
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from src.models.asymmetric_dcvc import (
+    AsymmetricDCVC,
+    set_customized_cuda_inference,
+    teacher_encode_latent,
+)
+from src.models.video_model import DMC, qp_shift
+from src.utils.common import create_folder, get_state_dict
+from src.utils.transforms import rgb2ycbcr
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train AsymmetricDCVC (Stage 1: KD Distillation, Stage 2: R-D Fine-Tuning)"
+    )
+    parser.add_argument(
+        "--dataset_dir",
+        type=str,
+        default="",
+        help="Path to Vimeo-90K root (contains sequences/) or a folder of video frames.",
+    )
+    parser.add_argument(
+        "--pretrained_ckpt",
+        type=str,
+        default="./checkpoints/cvpr2025_video.pth.tar",
+        help="Path to official pretrained DCVC-RT video checkpoint (DMC).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default="",
+        help="Optional student checkpoint (.pth) to resume from (e.g., Stage 1 ckpt for Stage 2).",
+    )
+    parser.add_argument(
+        "--stage",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Training stage: 1 = Feature KD Distillation, 2 = End-to-End R-D Fine-Tuning.",
+    )
+    parser.add_argument("--epochs", type=int, default=20, help="Number of training epochs.")
+    parser.add_argument("--batch_size", type=int, default=8, help="Mini-batch size.")
+    parser.add_argument(
+        "--save_dir",
+        type=str,
+        default="./checkpoints/asymmetric",
+        help="Directory to save checkpoints and training logs.",
+    )
+    parser.add_argument("--lr", type=float, default=2e-4, help="Initial AdamW learning rate.")
+    parser.add_argument("--min_lr", type=float, default=1e-6, help="Minimum cosine-annealing LR.")
+    parser.add_argument("--weight_decay", type=float, default=1e-4, help="AdamW weight decay.")
+    parser.add_argument("--grad_clip", type=float, default=1.0, help="Max gradient L2 norm.")
+    parser.add_argument(
+        "--crop_size",
+        type=int,
+        default=256,
+        help="Random spatial crop size (must be divisible by 64).",
+    )
+    parser.add_argument(
+        "--seq_len",
+        type=int,
+        default=3,
+        help="Number of consecutive frames per clip (>= 2; 3 trains both adaptor_i and adaptor_p).",
+    )
+    parser.add_argument("--qp_min", type=int, default=0, help="Minimum base QP in [0, 63].")
+    parser.add_argument("--qp_max", type=int, default=63, help="Maximum base QP in [0, 63].")
+    parser.add_argument(
+        "--lambda_min",
+        type=float,
+        default=85.0,
+        help="DCVC-RT Stage-2 R-D lambda at qp=0 (for [0, 1] MSE).",
+    )
+    parser.add_argument(
+        "--lambda_max",
+        type=float,
+        default=7680.0,
+        help="DCVC-RT Stage-2 R-D lambda at qp=63 (for [0, 1] MSE).",
+    )
+    parser.add_argument(
+        "--colorspace",
+        type=str,
+        choices=["ycbcr", "rgb"],
+        default="ycbcr",
+        help="Training colorspace (`ycbcr` matches official DCVC-RT pretrained weights).",
+    )
+    parser.add_argument("--channel_scale", type=float, default=0.5, help="EdgeEncoder channel ratio.")
+    parser.add_argument("--refine_channels", type=int, default=32, help="RefinementNet hidden channels.")
+    parser.add_argument("--refine_blocks", type=int, default=4, help="Number of NAFBlocks in RefinementNet.")
+    parser.add_argument("--num_workers", type=int, default=4, help="DataLoader workers.")
+    parser.add_argument(
+        "--use_thread_loader",
+        action="store_true",
+        help="Use multithreaded in-process batch loader (avoids Docker /dev/shm Bus errors).",
+    )
+    parser.add_argument("--log_interval", type=int, default=50, help="Steps between progress logs.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument(
+        "--no_bf16",
+        action="store_true",
+        help="Disable bfloat16 autocast and train entirely in float32.",
+    )
+    parser.add_argument(
+        "--sanity_check",
+        action="store_true",
+        help="Run a 1-batch synthetic 1080p training & gradient verification step and exit.",
+    )
+    return parser.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# Dataset Supporting Vimeo-90K & General Video Frame Folders
+# ---------------------------------------------------------------------------
+
+
+def _list_sorted_images(folder: Path) -> List[Path]:
+    files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    return sorted(files)
+
+
+class VideoSequenceDataset(Dataset):
+    """Loads multi-frame clips from either Vimeo-90K or arbitrary frame directories."""
+
+    def __init__(
+        self,
+        dataset_dir: str,
+        crop_size: int = 256,
+        seq_len: int = 3,
+        colorspace: str = "ycbcr",
+    ):
+        super().__init__()
+        self.root = Path(dataset_dir)
+        self.crop_size = crop_size
+        self.seq_len = max(2, seq_len)
+        self.colorspace = colorspace
+
+        if not self.root.exists():
+            raise FileNotFoundError(f"Dataset directory does not exist: {self.root}")
+
+        self.clips: List[List[Path]] = self._discover_clips()
+        if len(self.clips) == 0:
+            raise RuntimeError(
+                f"No valid frame sequences (length >= 2) found under {self.root}. "
+                f"Expected Vimeo-90K (`sequences/.../im1.png..im7.png`) or image folders."
+            )
+
+    def _discover_clips(self) -> List[List[Path]]:
+        clips: List[List[Path]] = []
+
+        # Case 1: Vimeo-90K septuplet/triplet with list file
+        seq_root = self.root / "sequences"
+        for list_name in ("sep_trainlist.txt", "tri_trainlist.txt"):
+            list_file = self.root / list_name
+            if list_file.is_file() and seq_root.is_dir():
+                with open(list_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        rel = line.strip()
+                        if not rel:
+                            continue
+                        clip_dir = seq_root / rel
+                        if clip_dir.is_dir():
+                            imgs = _list_sorted_images(clip_dir)
+                            if len(imgs) >= 2:
+                                clips.append(imgs)
+                if clips:
+                    return clips
+
+        # Case 2: Vimeo-90K sequences/ without list file or generic nested frame folders
+        search_root = seq_root if seq_root.is_dir() else self.root
+
+        # Check if search_root itself directly contains a sequence of frames
+        direct_imgs = _list_sorted_images(search_root)
+        if len(direct_imgs) >= 2:
+            # Slice long single-folder sequences into overlapping clips
+            step = max(1, self.seq_len - 1)
+            for i in range(0, len(direct_imgs) - 1, step):
+                sub = direct_imgs[i : i + max(self.seq_len, 2)]
+                if len(sub) >= 2:
+                    clips.append(sub)
+            return clips
+
+        # Otherwise recursively find leaf directories containing frame images
+        for dirpath, _, filenames in os.walk(search_root):
+            imgs = sorted(
+                Path(dirpath) / fn
+                for fn in filenames
+                if Path(fn).suffix.lower() in IMAGE_EXTS
+            )
+            if len(imgs) >= 2:
+                clips.append(imgs)
+        return clips
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def _load_rgb_tensor(self, path: Path) -> torch.Tensor:
+        img = Image.open(path).convert("RGB")
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        frame_paths = self.clips[idx]
+        n_avail = len(frame_paths)
+
+        if n_avail >= self.seq_len:
+            start = random.randint(0, n_avail - self.seq_len)
+            chosen = frame_paths[start : start + self.seq_len]
+        else:
+            # Repeat last frame if folder only has 2 frames and seq_len > 2
+            chosen = list(frame_paths) + [frame_paths[-1]] * (self.seq_len - n_avail)
+
+        frames = [self._load_rgb_tensor(p) for p in chosen]
+        clip = torch.stack(frames, dim=0)  # (T, 3, H, W)
+
+        _, _, H, W = clip.shape
+        # Pad if image is smaller than crop_size
+        if H < self.crop_size or W < self.crop_size:
+            pad_h = max(0, self.crop_size - H)
+            pad_w = max(0, self.crop_size - W)
+            clip = F.pad(clip, (0, pad_w, 0, pad_h), mode="replicate")
+            _, _, H, W = clip.shape
+
+        top = random.randint(0, H - self.crop_size)
+        left = random.randint(0, W - self.crop_size)
+        clip = clip[:, :, top : top + self.crop_size, left : left + self.crop_size]
+
+        # Random horizontal flip consistently across all frames in clip
+        if random.random() < 0.5:
+            clip = torch.flip(clip, dims=[-1])
+
+        if self.colorspace == "ycbcr":
+            clip = rgb2ycbcr(clip)
+
+        return clip
+
+
+class ThreadedBatchLoader:
+    """In-process multithreaded DataLoader avoiding /dev/shm IPC limits in Docker.
+
+    PIL PNG decoding releases the Python GIL, so a small ThreadPoolExecutor +
+    bounded prefetch queue overlaps disk I/O with GPU compute at 0 /dev/shm cost.
+    """
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        batch_size: int,
+        shuffle: bool = True,
+        num_workers: int = 4,
+        drop_last: bool = True,
+        prefetch_batches: int = 4,
+    ):
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.num_workers = max(1, num_workers)
+        self.drop_last = drop_last
+        self.prefetch_batches = max(2, prefetch_batches)
+
+    def __len__(self) -> int:
+        n = len(self.dataset)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        indices = list(range(len(self.dataset)))
+        if self.shuffle:
+            random.shuffle(indices)
+        n_batches = len(self)
+        batches = [
+            indices[i * self.batch_size : (i + 1) * self.batch_size]
+            for i in range(n_batches)
+        ]
+
+        q: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
+        sentinel = object()
+        stop_event = threading.Event()
+
+        def producer():
+            try:
+                with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
+                    for batch_idx in batches:
+                        if stop_event.is_set():
+                            break
+                        samples = list(pool.map(self.dataset.__getitem__, batch_idx))
+                        q.put(torch.stack(samples, dim=0))
+            except Exception as exc:
+                q.put(exc)
+            finally:
+                q.put(sentinel)
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop_event.set()
+            t.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# DCVC-RT Lambda Schedule & Loss Functions
+# ---------------------------------------------------------------------------
+
+
+def compute_lambda_from_qp(
+    qp: torch.Tensor,
+    lambda_min: float = 85.0,
+    lambda_max: float = 7680.0,
+    max_qp: int = 63,
+) -> torch.Tensor:
+    """DCVC-RT exponential QP-to-lambda schedule for MSE in [0, 1].
+
+    lambda(qp) = lambda_min * (lambda_max / lambda_min) ** (qp / 63)
+    """
+    qp_clamped = torch.clamp(qp.float(), 0.0, float(max_qp))
+    ratio = lambda_max / lambda_min
+    return lambda_min * torch.pow(
+        torch.tensor(ratio, device=qp.device, dtype=torch.float32),
+        qp_clamped / float(max_qp),
+    )
+
+
+def verify_freeze_integrity(model: AsymmetricDCVC) -> None:
+    """Assert that every frozen CloudDecoder pretrained parameter has requires_grad=False
+    and no accumulated gradients."""
+    for name, param in model.frozen_named_parameters():
+        if param.requires_grad:
+            raise AssertionError(f"Frozen CloudDecoder parameter leaked requires_grad=True: {name}")
+        if param.grad is not None:
+            raise AssertionError(f"Frozen CloudDecoder parameter received non-None grad: {name}")
+
+
+def run_train_step(
+    student: AsymmetricDCVC,
+    teacher: Optional[DMC],
+    clip: torch.Tensor,
+    stage: int,
+    qp_min: int,
+    qp_max: int,
+    lambda_min: float,
+    lambda_max: float,
+    use_bf16: bool,
+) -> Tuple[torch.Tensor, dict]:
+    """Execute one multi-frame forward + loss computation for Stage 1 or Stage 2.
+
+    Args:
+        clip: `(B, T, 3, H, W)` tensor in `[0, 1]`.
+    """
+    device = clip.device
+    B, T, _, _, _ = clip.shape
+    assert T >= 2, "Need at least 2 frames (ref + target) per training clip."
+
+    base_qp = torch.randint(qp_min, qp_max + 1, (B,), device=device, dtype=torch.long)
+    amp_enabled = use_bf16 and (device.type == "cuda")
+
+    total_loss = torch.zeros((), device=device, dtype=torch.float32)
+    metrics = {"loss": 0.0, "kd_y": 0.0, "mse_x": 0.0, "bpp": 0.0, "psnr": 0.0}
+
+    ref_frame: Optional[torch.Tensor] = clip[:, 0]
+    ref_feature: Optional[torch.Tensor] = None
+    num_p_frames = T - 1
+
+    for t in range(1, T):
+        x_gt = clip[:, t]
+        shift_val = qp_shift[(t - 1) % len(qp_shift)]
+        curr_qp = base_qp + shift_val
+
+        # Ground-truth Teacher latent (Stage 1 only) in float32
+        y_teacher = None
+        if stage == 1:
+            assert teacher is not None
+            t_out = teacher_encode_latent(
+                teacher_dmc=teacher,
+                x=x_gt,
+                ref_frame=ref_frame,
+                ref_feature=ref_feature,
+                qp=curr_qp,
+            )
+            y_teacher = t_out["y_teacher"]
+
+        # Student forward: backbone in bf16 autocast, entropy model strictly in float32
+        with torch.amp.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=amp_enabled,
+        ):
+            s_out = student(
+                x=x_gt,
+                ref_frame=ref_frame,
+                ref_feature=ref_feature,
+                qp=curr_qp,
+                use_noise=True,
+            )
+
+        y_student = s_out["y"].float()
+        x_hat = s_out["x_hat"].float()
+        x_gt_f32 = x_gt.float()
+        bpp = s_out["bpp"].float()
+
+        mse_per_sample = (x_hat - x_gt_f32).pow(2).mean(dim=(1, 2, 3))
+        mse_x = mse_per_sample.mean()
+
+        if stage == 1:
+            # Stage 1: Feature Alignment Distillation
+            kd_y = F.mse_loss(y_student, y_teacher.float())
+            step_loss = kd_y + 0.1 * mse_x
+            metrics["kd_y"] += kd_y.item()
+        else:
+            # Stage 2: End-to-End Rate-Distortion Fine-Tuning
+            lam = compute_lambda_from_qp(
+                base_qp,
+                lambda_min=lambda_min,
+                lambda_max=lambda_max,
+            )
+            step_loss = bpp + (lam * mse_per_sample).mean()
+
+        total_loss = total_loss + step_loss / num_p_frames
+        metrics["mse_x"] += mse_x.item()
+        metrics["bpp"] += bpp.item()
+        psnr_val = 10.0 * math.log10(1.0 / max(mse_x.item(), 1e-10))
+        metrics["psnr"] += psnr_val
+
+        # Advance DPB reference via truncated BPTT (trains feature_adaptor_p for t >= 2)
+        ref_frame = None
+        ref_feature = s_out["feature"].detach().float()
+
+    metrics["loss"] = total_loss.item()
+    metrics["kd_y"] /= num_p_frames
+    metrics["mse_x"] /= num_p_frames
+    metrics["bpp"] /= num_p_frames
+    metrics["psnr"] /= num_p_frames
+    return total_loss, metrics
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_models(
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Tuple[AsymmetricDCVC, Optional[DMC]]:
+    """Build Student (`AsymmetricDCVC`) and frozen Teacher (`DMC`)."""
+    # Force pure PyTorch ops so autograd, bfloat16, and batch_size > 1 work reliably
+    set_customized_cuda_inference(False)
+
+    student = AsymmetricDCVC(
+        channel_scale=args.channel_scale,
+        refine_channels=args.refine_channels,
+        refine_blocks=args.refine_blocks,
+    )
+
+    state_dict = None
+    if args.pretrained_ckpt and os.path.isfile(args.pretrained_ckpt):
+        print(f"[Init] Loading official DCVC-RT checkpoint: {args.pretrained_ckpt}")
+        state_dict = get_state_dict(args.pretrained_ckpt)
+        student.load_pretrained_dmc(state_dict, warm_start_qp=True)
+    else:
+        print(
+            f"[Warn] Pretrained checkpoint not found at '{args.pretrained_ckpt}'. "
+            "Using random weights (acceptable only for --sanity_check)."
+        )
+
+    if args.resume:
+        print(f"[Init] Loading student checkpoint from: {args.resume}")
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if "student" in ckpt:
+            student.load_student_state_dict(ckpt["student"])
+        else:
+            student.load_student_state_dict(ckpt)
+
+    student = student.to(device)
+    student.cloud_decoder.freeze_pretrained()
+
+    teacher = None
+    if args.stage == 1:
+        teacher = DMC()
+        if state_dict is not None:
+            teacher.load_state_dict(state_dict, strict=True)
+        teacher = teacher.to(device)
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+    trainable_cnt = sum(p.numel() for p in student.trainable_parameters())
+    frozen_cnt = sum(p.numel() for _, p in student.frozen_named_parameters())
+    print(
+        f"[Model] Trainable params (EdgeEncoder + RefinementNet): {trainable_cnt / 1e6:.3f} M | "
+        f"Frozen params (CloudDecoder + EntropyModel): {frozen_cnt / 1e6:.3f} M"
+    )
+    return student, teacher
+
+
+def run_training_sanity_check(args: argparse.Namespace, device: torch.device) -> None:
+    """1-batch 1920x1080 synthetic training verification for both Stage 1 & Stage 2."""
+    print("=" * 72)
+    print(f"[Sanity Check] Running 1-batch 1920x1080 training test on {device} (bf16={not args.no_bf16})")
+    print("=" * 72)
+
+    student, teacher = build_models(args, device)
+    if teacher is None:
+        teacher = DMC().to(device).eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+    optimizer = torch.optim.AdamW(
+        student.trainable_parameters(), lr=args.lr, weight_decay=args.weight_decay
+    )
+
+    # Synthetic 3-frame 1080p clip (B=1, T=3, C=3, H=1080, W=1920)
+    clip = torch.rand((1, 3, 3, 1080, 1920), device=device, dtype=torch.float32)
+
+    for stg in (1, 2):
+        student.train()
+        optimizer.zero_grad(set_to_none=True)
+        loss, metrics = run_train_step(
+            student=student,
+            teacher=teacher,
+            clip=clip,
+            stage=stg,
+            qp_min=args.qp_min,
+            qp_max=args.qp_max,
+            lambda_min=args.lambda_min,
+            lambda_max=args.lambda_max,
+            use_bf16=not args.no_bf16,
+        )
+        loss.backward()
+
+        # Verify frozen CloudDecoder parameters have grad == None
+        verify_freeze_integrity(student)
+
+        # Verify trainable EdgeEncoder + RefinementNet parameters received valid finite grads
+        missing_grads = []
+        for name, p in list(student.edge_encoder.named_parameters()) + list(
+            student.cloud_decoder.refinement_net.named_parameters()
+        ):
+            if p.grad is None:
+                missing_grads.append(name)
+            elif not torch.isfinite(p.grad).all():
+                raise AssertionError(f"Non-finite gradient detected in {name} (stage {stg})")
+
+        if missing_grads:
+            raise AssertionError(
+                f"Trainable parameters missing gradients in stage {stg}: {missing_grads}"
+            )
+
+        torch.nn.utils.clip_grad_norm_(student.trainable_parameters(), args.grad_clip)
+        optimizer.step()
+        print(
+            f"  [PASS] Stage {stg} | loss={metrics['loss']:.6f} | kd_y={metrics['kd_y']:.6f} | "
+            f"bpp={metrics['bpp']:.4f} | psnr={metrics['psnr']:.2f} dB | "
+            f"frozen_grads=ALL_NONE | trainable_grads=ALL_FINITE"
+        )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    print("[Sanity Check] Training pipeline verified successfully!")
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+    try:
+        torch.multiprocessing.set_sharing_strategy("file_system")
+    except Exception:
+        pass
+
+    assert args.crop_size % 64 == 0, "--crop_size must be a multiple of 64."
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+
+    if args.sanity_check:
+        run_training_sanity_check(args, device)
+        return
+
+    if not args.dataset_dir:
+        raise ValueError("--dataset_dir is required unless --sanity_check is enabled.")
+
+    create_folder(args.save_dir, print_if_create=True)
+    student, teacher = build_models(args, device)
+
+    dataset = VideoSequenceDataset(
+        dataset_dir=args.dataset_dir,
+        crop_size=args.crop_size,
+        seq_len=args.seq_len,
+        colorspace=args.colorspace,
+    )
+    if args.use_thread_loader:
+        dataloader = ThreadedBatchLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=max(1, args.num_workers),
+            drop_last=True,
+        )
+    else:
+        dataloader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(args.num_workers > 0),
+            drop_last=True,
+        )
+    print(f"[Data] Found {len(dataset)} video clips ({len(dataloader)} steps/epoch).")
+
+    optimizer = torch.optim.AdamW(
+        student.trainable_parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=max(1, args.epochs),
+        eta_min=args.min_lr,
+    )
+
+    best_loss = float("inf")
+    history = []
+
+    for epoch in range(1, args.epochs + 1):
+        student.train()
+        epoch_start = time.time()
+        running = {"loss": 0.0, "kd_y": 0.0, "mse_x": 0.0, "bpp": 0.0, "psnr": 0.0}
+
+        for step, clip in enumerate(dataloader, start=1):
+            clip = clip.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            loss, step_metrics = run_train_step(
+                student=student,
+                teacher=teacher,
+                clip=clip,
+                stage=args.stage,
+                qp_min=args.qp_min,
+                qp_max=args.qp_max,
+                lambda_min=args.lambda_min,
+                lambda_max=args.lambda_max,
+                use_bf16=not args.no_bf16,
+            )
+            loss.backward()
+
+            if epoch == 1 and step == 1:
+                verify_freeze_integrity(student)
+
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(student.trainable_parameters(), args.grad_clip)
+            optimizer.step()
+
+            for k in running:
+                running[k] += step_metrics[k]
+
+            if step % args.log_interval == 0 or step == len(dataloader):
+                avg_loss = running["loss"] / step
+                avg_kd = running["kd_y"] / step
+                avg_bpp = running["bpp"] / step
+                avg_psnr = running["psnr"] / step
+                cur_lr = optimizer.param_groups[0]["lr"]
+                print(
+                    f"[Stage {args.stage}][Epoch {epoch:03d}/{args.epochs:03d}] "
+                    f"Step {step:05d}/{len(dataloader):05d} | "
+                    f"loss={avg_loss:.5f} | kd_y={avg_kd:.5f} | "
+                    f"bpp={avg_bpp:.4f} | psnr={avg_psnr:.2f} dB | lr={cur_lr:.2e}",
+                    flush=True,
+                )
+
+        scheduler.step()
+        elapsed = time.time() - epoch_start
+        epoch_summary = {k: v / max(1, len(dataloader)) for k, v in running.items()}
+        epoch_summary["epoch"] = epoch
+        epoch_summary["stage"] = args.stage
+        epoch_summary["elapsed_sec"] = elapsed
+        history.append(epoch_summary)
+
+        ckpt_payload = {
+            "stage": args.stage,
+            "epoch": epoch,
+            "student": student.get_student_state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "metrics": epoch_summary,
+            "config": {
+                "channel_scale": args.channel_scale,
+                "refine_channels": args.refine_channels,
+                "refine_blocks": args.refine_blocks,
+                "colorspace": args.colorspace,
+            },
+        }
+        latest_path = os.path.join(args.save_dir, f"asymmetric_stage{args.stage}_latest.pth")
+        torch.save(ckpt_payload, latest_path)
+
+        if epoch_summary["loss"] < best_loss:
+            best_loss = epoch_summary["loss"]
+            best_path = os.path.join(args.save_dir, f"asymmetric_stage{args.stage}_best.pth")
+            torch.save(ckpt_payload, best_path)
+            print(f"  -> Saved new best checkpoint: {best_path} (loss={best_loss:.5f})")
+
+        with open(
+            os.path.join(args.save_dir, f"train_log_stage{args.stage}.json"),
+            "w",
+            encoding="utf-8",
+        ) as fp:
+            json.dump(history, fp, indent=2)
+
+
+if __name__ == "__main__":
+    main()

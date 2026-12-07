@@ -5,6 +5,25 @@
 *.so
 build/
 *.tar
+*.pth
+*.ckpt
+*.yuv
+*.log
 *.pyd
 *.egg-info
 *.json
+
+# Local runtime outputs, logs, and temporary files
+DCVC-family/DCVC-RT/logs/
+DCVC-family/DCVC-RT/out_kimono/
+DCVC-family/DCVC-RT/out_bin/
+DCVC-family/DCVC-RT/checkpoints/asymmetric/
+DCVC-family/DCVC-RT/WARNING:
+DCVC-family/DCVC-RT/src/layers/extensions/inference/build_err.log
+src/layers/extensions/inference/build_err.log
+tmp_test/
+third_party/cutlass/
+
+# Keep thesis outputs (figures, markdown reports, benchmark json) tracked
+!DCVC-family/DCVC-RT/thesis/**/*.png
+!DCVC-family/DCVC-RT/thesis/**/*.json

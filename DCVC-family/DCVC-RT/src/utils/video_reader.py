@@ -16,6 +16,8 @@ class PNGReader():
         pngs = os.listdir(self.src_path)
         if 'im1.png' in pngs:
             self.padding = 1
+        elif 'im001.png' in pngs:
+            self.padding = 3
         elif 'im00001.png' in pngs:
             self.padding = 5
         else:

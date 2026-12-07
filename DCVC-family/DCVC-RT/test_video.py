@@ -389,7 +389,12 @@ def init_func(args, gpu_num):
     if gpu_id >= 0:
         if args.cuda_idx is not None:
             gpu_id = args.cuda_idx[gpu_id]
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+        elif 'CUDA_VISIBLE_DEVICES' in os.environ and os.environ['CUDA_VISIBLE_DEVICES'].strip():
+            visible_gpus = [s.strip() for s in os.environ['CUDA_VISIBLE_DEVICES'].split(',') if s.strip()]
+            os.environ['CUDA_VISIBLE_DEVICES'] = visible_gpus[gpu_id % len(visible_gpus)]
+        else:
+            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
         device = "cuda:0"
     else:
         device = "cpu"

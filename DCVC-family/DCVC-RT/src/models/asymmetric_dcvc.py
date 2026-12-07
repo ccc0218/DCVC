@@ -1,0 +1,1241 @@
+# Copyright (c) AsymmetricDCVC Refactoring based on DCVC-RT (Microsoft Corporation).
+# Licensed under the MIT License.
+
+"""Asymmetric Neural Video Codec (AsymmetricDCVC) built on top of DCVC-RT.
+
+Decouples DCVC-RT into:
+  1. EdgeEncoder: 0.5x channel-pruned encoder with DepthwiseSeparableConv2d
+     replacing all standard 3x3 convolutions, plus a 1x1 output projection
+     guaranteeing exact latent y shape (B, 128, H_pad // 16, W_pad // 16).
+  2. CloudDecoder: Strictly frozen official pretrained DCVC-RT decoder &
+     entropy model (100% bitstream-compatible with DCVC-RT), followed by a
+     trainable RefinementNet (4x NAFBlock + global residual skip connection)
+     to recover high-frequency details lost by the lightweight edge encoder.
+"""
+
+from contextlib import contextmanager
+import math
+from typing import Dict, Iterator, List, Optional, Tuple, Union
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+import src.layers.cuda_inference as _cuda_inf_mod
+import src.layers.layers as _layers_mod
+import src.models.image_model as _image_mod
+import src.models.video_model as _video_mod
+from src.layers.cuda_inference import (
+    replicate_pad,
+    round_and_to_int8,
+)
+from src.layers.layers import (
+    DepthConvBlock,
+    ResidualBlockWithStride2,
+    WSiLU,
+    WSiLUChunkAdd,
+)
+from src.models.common_model import CompressionModel
+from src.models.video_model import (
+    DMC,
+    Decoder,
+    FeatureExtractor,
+    HyperDecoder,
+    HyperEncoder,
+    PriorFusion,
+    ReconGeneration,
+    RefFrame,
+    SpatialPrior,
+    extra_qp,
+    g_ch_d,
+    g_ch_recon,
+    g_ch_src_d,
+    g_ch_y,
+    g_ch_z,
+    qp_shift,
+)
+
+
+def set_customized_cuda_inference(enabled: bool) -> bool:
+    """Toggle DCVC-RT custom inference-only CUDA kernels across all modules.
+
+    DCVC-RT's custom C++/CUDA inference extension (`DepthConvProxy`,
+    `SubpelConv2xProxy`, etc.) enforces `B == 1`, has no autograd backward
+    support, and does not support `bfloat16` training. Disabling it cleanly
+    falls back to exact PyTorch ops while keeping rANS `EntropyCoder` active.
+
+    Returns:
+        Previous state of `CUSTOMIZED_CUDA_INFERENCE`.
+    """
+    prev = _cuda_inf_mod.CUSTOMIZED_CUDA_INFERENCE
+    _cuda_inf_mod.CUSTOMIZED_CUDA_INFERENCE = enabled
+    _layers_mod.CUSTOMIZED_CUDA_INFERENCE = enabled
+    _video_mod.CUSTOMIZED_CUDA_INFERENCE = enabled
+    _image_mod.CUSTOMIZED_CUDA_INFERENCE = enabled
+    return prev
+
+
+@contextmanager
+def torch_ops_context():
+    """Temporarily force pure PyTorch execution for autograd/bf16/batched ops."""
+    prev = set_customized_cuda_inference(False)
+    try:
+        yield
+    finally:
+        set_customized_cuda_inference(prev)
+
+
+def _select_q_param(
+    q_table: torch.Tensor,
+    qp: Union[int, torch.Tensor],
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Index per-QP scaling table for either scalar int or batched (B,) tensor."""
+    if isinstance(qp, int):
+        q = q_table[qp : qp + 1]
+    elif isinstance(qp, torch.Tensor):
+        qp_idx = qp.to(device=q_table.device, dtype=torch.long).reshape(-1)
+        if qp_idx.numel() == 1 and batch_size > 1:
+            q = q_table[qp_idx].expand(batch_size, -1, -1, -1)
+        else:
+            q = q_table[qp_idx]
+    else:
+        raise TypeError(f"Unsupported qp type: {type(qp)}")
+    return q.to(device=device, dtype=dtype)
+
+
+def _qp_to_index_tensor(
+    qp: Union[int, torch.Tensor],
+    batch_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Convert scalar or tensor QP into a (B,) int64 tensor for BitEstimator."""
+    if isinstance(qp, int):
+        return torch.full((batch_size,), qp, dtype=torch.long, device=device)
+    qp_t = qp.to(device=device, dtype=torch.long).reshape(-1)
+    if qp_t.numel() == 1 and batch_size > 1:
+        qp_t = qp_t.expand(batch_size)
+    return qp_t
+
+
+def _ste_round_clamp(x: torch.Tensor, min_val: float = -128.0, max_val: float = 127.0) -> torch.Tensor:
+    """Straight-through estimator for rounded and int8-clamped quantization."""
+    q = torch.clamp(torch.round(x), min_val, max_val)
+    return (q - x).detach() + x
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Edge Building Blocks (0.5x Pruned + Depthwise Separable Conv)
+# ---------------------------------------------------------------------------
+
+
+class DepthwiseSeparableConv2d(nn.Module):
+    """Depthwise Separable 2D Convolution: 3x3 Depthwise Conv -> 1x1 Pointwise Conv."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 3,
+        stride: int = 1,
+        padding: int = 1,
+        dilation: int = 1,
+        bias: bool = True,
+    ):
+        super().__init__()
+        self.depthwise = nn.Conv2d(
+            in_channels,
+            in_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=in_channels,
+            bias=False,
+        )
+        self.pointwise = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
+            bias=bias,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pointwise(self.depthwise(x))
+
+
+class LightweightDepthConvBlock(nn.Module):
+    """Lightweight replacement for DCVC-RT `DepthConvBlock` used in `EdgeEncoder`.
+
+    Uses `DepthwiseSeparableConv2d` for spatial 3x3 mixing and operates at
+    pruned channel width (`out_ch = C // 2`, with bottleneck/FFN scaled down
+    by 50% relative to the original 256-channel block).
+    """
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        shortcut: bool = False,
+        force_adaptor: bool = False,
+    ):
+        super().__init__()
+        self.adaptor = None
+        if in_ch != out_ch or force_adaptor:
+            self.adaptor = nn.Conv2d(in_ch, out_ch, kernel_size=1)
+        self.shortcut = shortcut
+        self.dc = nn.Sequential(
+            nn.Conv2d(out_ch, out_ch, kernel_size=1),
+            WSiLU(),
+            DepthwiseSeparableConv2d(out_ch, out_ch, kernel_size=3, stride=1, padding=1),
+        )
+        self.ffn = nn.Sequential(
+            nn.Conv2d(out_ch, out_ch * 4, kernel_size=1),
+            WSiLUChunkAdd(),
+            nn.Conv2d(out_ch * 2, out_ch, kernel_size=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.adaptor is not None:
+            x = self.adaptor(x)
+        out = self.dc(x) + x
+        out = self.ffn(out) + out
+        if self.shortcut:
+            out = out + x
+        return out
+
+
+class EdgeFeatureExtractor(nn.Module):
+    """0.5x channel-pruned mirror of DCVC-RT `FeatureExtractor` (256 -> 128)."""
+
+    def __init__(self, ch_d: int = g_ch_d // 2):
+        super().__init__()
+        self.ch_d = ch_d
+        self.conv1 = nn.Sequential(
+            LightweightDepthConvBlock(ch_d, ch_d),
+            LightweightDepthConvBlock(ch_d, ch_d),
+        )
+        self.conv2 = nn.Sequential(
+            LightweightDepthConvBlock(ch_d, ch_d),
+            LightweightDepthConvBlock(ch_d, ch_d),
+            LightweightDepthConvBlock(ch_d, ch_d),
+            LightweightDepthConvBlock(ch_d, ch_d),
+        )
+
+    def forward(self, x: torch.Tensor, quant: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x1 = self.conv1(x)
+        if quant is not None:
+            x1 = x1 * quant
+        ctx = self.conv2(x1)
+        return ctx
+
+
+class EdgeContextualEncoder(nn.Module):
+    """0.5x channel-pruned + DSC mirror of DCVC-RT `Encoder`.
+
+    Internal channels are halved (`g_ch_d -> g_ch_d // 2 = 128`,
+    `g_ch_y -> g_ch_y // 2 = 64`), all 3x3 convolutions are replaced with
+    `DepthwiseSeparableConv2d`, and a final `1x1` projection (`out_proj`)
+    restores the exact original latent dimension `g_ch_y = 128`.
+    """
+
+    def __init__(
+        self,
+        ch_src: int = g_ch_src_d,
+        ch_d: int = g_ch_d // 2,
+        ch_y_mid: int = g_ch_y // 2,
+        ch_y_out: int = g_ch_y,
+    ):
+        super().__init__()
+        self.ch_d = ch_d
+        self.ch_y_mid = ch_y_mid
+        self.ch_y_out = ch_y_out
+
+        self.conv1 = nn.Conv2d(ch_src, ch_d, kernel_size=1)
+        self.conv2 = nn.Sequential(
+            LightweightDepthConvBlock(ch_d * 2, ch_d),
+            LightweightDepthConvBlock(ch_d, ch_d),
+        )
+        self.conv3 = LightweightDepthConvBlock(ch_d, ch_d)
+        # Replace original standard 3x3 stride-2 Conv2d with DepthwiseSeparableConv2d
+        self.down = DepthwiseSeparableConv2d(ch_d, ch_y_mid, kernel_size=3, stride=2, padding=1)
+        # 1x1 projection restoring exact original latent y channel count (g_ch_y = 128)
+        self.out_proj = nn.Conv2d(ch_y_mid, ch_y_out, kernel_size=1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ctx: torch.Tensor,
+        quant_step: torch.Tensor,
+    ) -> torch.Tensor:
+        feature = F.pixel_unshuffle(x, 8)
+        feature = self.conv1(feature)
+        feature = self.conv2(torch.cat((feature, ctx), dim=1))
+        feature = self.conv3(feature)
+        feature = feature * quant_step
+        feature = self.down(feature)
+        y = self.out_proj(feature)
+        return y
+
+
+class EdgeEncoder(nn.Module):
+    """Decoupled lightweight Edge Encoder for AsymmetricDCVC.
+
+    Encapsulates `feature_adaptor_i`, `feature_adaptor_p`,
+    `feature_extractor` (`EdgeFeatureExtractor`), and `encoder`
+    (`EdgeContextualEncoder`), all operating at 0.5x channel width with
+    `DepthwiseSeparableConv2d`.
+
+    Output latent `y` has shape `(B, 128, H_pad // 16, W_pad // 16)`,
+    100% identical to official DCVC-RT `DMC.encoder`.
+    """
+
+    def __init__(self, channel_scale: float = 0.5):
+        super().__init__()
+        ch_d_edge = max(16, int(round(g_ch_d * channel_scale)))
+        ch_y_mid = max(16, int(round(g_ch_y * channel_scale)))
+        self.ch_d_edge = ch_d_edge
+        self.ch_y_mid = ch_y_mid
+        self.ch_y_out = g_ch_y
+        self.num_qp = CompressionModel.get_qp_num() + extra_qp
+
+        self.feature_adaptor_i = LightweightDepthConvBlock(g_ch_src_d, ch_d_edge)
+        # Accepts frozen decoder's 256-ch DPB feature and projects to 128-ch
+        self.feature_adaptor_p = nn.Conv2d(g_ch_d, ch_d_edge, kernel_size=1)
+        self.feature_extractor = EdgeFeatureExtractor(ch_d=ch_d_edge)
+        self.encoder = EdgeContextualEncoder(
+            ch_src=g_ch_src_d,
+            ch_d=ch_d_edge,
+            ch_y_mid=ch_y_mid,
+            ch_y_out=g_ch_y,
+        )
+
+        self.q_encoder = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
+        self.q_feature = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
+
+    @torch.no_grad()
+    def init_qp_from_pretrained_dmc(self, dmc_state_dict: Dict[str, torch.Tensor]) -> None:
+        """Warm-start QP scaling curves from pretrained DCVC-RT `DMC` state dict."""
+        if "q_encoder" in dmc_state_dict:
+            src_q = dmc_state_dict["q_encoder"].float()
+            # Average adjacent channel pairs when halving 256 -> 128
+            if src_q.shape[1] == self.ch_d_edge * 2:
+                init_q = 0.5 * (src_q[:, 0::2] + src_q[:, 1::2])
+            else:
+                init_q = src_q[:, : self.ch_d_edge]
+            self.q_encoder.data.copy_(init_q.to(self.q_encoder.dtype))
+
+        if "q_feature" in dmc_state_dict:
+            src_qf = dmc_state_dict["q_feature"].float()
+            if src_qf.shape[1] == self.ch_d_edge * 2:
+                init_qf = 0.5 * (src_qf[:, 0::2] + src_qf[:, 1::2])
+            else:
+                init_qf = src_qf[:, : self.ch_d_edge]
+            self.q_feature.data.copy_(init_qf.to(self.q_feature.dtype))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ref_frame: Optional[torch.Tensor] = None,
+        ref_feature: Optional[torch.Tensor] = None,
+        qp: Union[int, torch.Tensor] = 32,
+    ) -> torch.Tensor:
+        """Encode current frame `x` into latent tensor `y`.
+
+        Args:
+            x: Current frame `(B, 3, H, W)` in `[0, 1]` (padded to multiple of 16).
+            ref_frame: Reference reconstructed frame `(B, 3, H, W)` if `ref_feature` is None.
+            ref_feature: Reference decoder feature `(B, 256, H//8, W//8)` from DPB.
+            qp: Quantization parameter `int` in `[0, 71]` or `(B,)` tensor.
+
+        Returns:
+            Latent `y` of shape `(B, 128, H // 16, W // 16)`.
+        """
+        B = x.shape[0]
+        q_enc = _select_q_param(self.q_encoder, qp, B, x.device, x.dtype)
+        q_feat = _select_q_param(self.q_feature, qp, B, x.device, x.dtype)
+
+        if ref_feature is not None:
+            feat = self.feature_adaptor_p(ref_feature.to(dtype=x.dtype))
+        else:
+            if ref_frame is None:
+                ref_frame = x
+            feat = self.feature_adaptor_i(F.pixel_unshuffle(ref_frame.to(dtype=x.dtype), 8))
+
+        ctx = self.feature_extractor(feat, q_feat)
+        y = self.encoder(x, ctx, q_enc)
+        return y
+
+
+# ---------------------------------------------------------------------------
+# Cloud Post-Decoding Refinement Network (4x NAFBlock + Global Residual Skip)
+# ---------------------------------------------------------------------------
+
+
+class LayerNorm2d(nn.Module):
+    """Channel-wise LayerNorm for (N, C, H, W) tensors, stable under bf16/fp16."""
+
+    def __init__(self, channels: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_f32 = x.float()
+        mean = x_f32.mean(dim=1, keepdim=True)
+        var = (x_f32 - mean).pow(2).mean(dim=1, keepdim=True)
+        normed = (x_f32 - mean) * torch.rsqrt(var + self.eps)
+        out = normed.to(orig_dtype)
+        return out * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
+
+
+class SimpleGate(nn.Module):
+    """Elementwise gated activation from NAFNet."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=1)
+        return x1 * x2
+
+
+class NAFBlock(nn.Module):
+    """Nonlinear Activation Free Block (NAFNet, ECCV 2022) for detail restoration."""
+
+    def __init__(
+        self,
+        channels: int,
+        dw_expand: int = 2,
+        ffn_expand: int = 2,
+        init_scale: float = 0.1,
+    ):
+        super().__init__()
+        dw_ch = channels * dw_expand
+        self.norm1 = LayerNorm2d(channels)
+        self.conv1 = nn.Conv2d(channels, dw_ch, kernel_size=1, bias=True)
+        self.conv2 = nn.Conv2d(dw_ch, dw_ch, kernel_size=3, padding=1, groups=dw_ch, bias=True)
+        self.sg = SimpleGate()
+        # Simplified Channel Attention (SCA)
+        self.sca = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(dw_ch // 2, dw_ch // 2, kernel_size=1, bias=True),
+        )
+        self.conv3 = nn.Conv2d(dw_ch // 2, channels, kernel_size=1, bias=True)
+
+        ffn_ch = channels * ffn_expand
+        self.norm2 = LayerNorm2d(channels)
+        self.conv4 = nn.Conv2d(channels, ffn_ch, kernel_size=1, bias=True)
+        self.conv5 = nn.Conv2d(ffn_ch // 2, channels, kernel_size=1, bias=True)
+
+        self.beta = nn.Parameter(torch.full((1, channels, 1, 1), init_scale))
+        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), init_scale))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.norm1(x)
+        y = self.conv1(y)
+        y = self.conv2(y)
+        y = self.sg(y)
+        y = y * self.sca(y)
+        y = self.conv3(y)
+        x = x + y * self.beta
+
+        y = self.norm2(x)
+        y = self.conv4(y)
+        y = self.sg(y)
+        y = self.conv5(y)
+        return x + y * self.gamma
+
+
+class RefinementNet(nn.Module):
+    """Trainable post-decoding detail refinement network with global residual skip.
+
+    `out = decoded_frame + refine(decoded_frame)`
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        mid_channels: int = 32,
+        num_blocks: int = 4,
+    ):
+        super().__init__()
+        self.intro = nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1)
+        self.blocks = nn.Sequential(*[NAFBlock(mid_channels) for _ in range(num_blocks)])
+        self.outro = nn.Conv2d(mid_channels, in_channels, kernel_size=3, padding=1)
+
+        # Near-identity initialization: starts virtually identical to frozen decoder
+        # while allowing non-zero gradients to reach all blocks on step 1.
+        nn.init.normal_(self.outro.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(self.outro.bias)
+
+    def forward(self, decoded_frame: torch.Tensor) -> torch.Tensor:
+        feat = self.intro(decoded_frame)
+        feat = self.blocks(feat)
+        residual = self.outro(feat)
+        return decoded_frame + residual
+
+
+# ---------------------------------------------------------------------------
+# Cloud Decoder (Frozen Pretrained DCVC-RT Decoder + Entropy Model + Refinement)
+# ---------------------------------------------------------------------------
+
+
+class CloudDecoder(CompressionModel):
+    """Enhanced Cloud Decoder wrapping frozen pretrained DCVC-RT + RefinementNet.
+
+    Holds all pretrained DCVC-RT decoding & entropy-modeling components
+    (strictly frozen via `requires_grad_(False)`), plus the trainable
+    `RefinementNet` applied to the reconstructed frame output.
+    """
+
+    _FROZEN_SUBMODULE_NAMES = (
+        "bit_estimator_z",
+        "feature_adaptor_i",
+        "feature_adaptor_p",
+        "feature_extractor",
+        "hyper_encoder",
+        "hyper_decoder",
+        "temporal_prior_encoder",
+        "y_prior_fusion",
+        "y_spatial_prior",
+        "decoder",
+        "recon_generation_net",
+    )
+    _FROZEN_PARAM_NAMES = (
+        "q_decoder",
+        "q_feature",
+        "q_recon",
+    )
+
+    def __init__(
+        self,
+        refine_channels: int = 32,
+        refine_blocks: int = 4,
+    ):
+        super().__init__(z_channel=g_ch_z, extra_qp=extra_qp)
+        self.qp_shift = qp_shift
+
+        # Exact DCVC-RT pretrained architecture (excluding original `encoder` & `q_encoder`)
+        self.feature_adaptor_i = DepthConvBlock(g_ch_src_d, g_ch_d)
+        self.feature_adaptor_p = nn.Conv2d(g_ch_d, g_ch_d, 1)
+        self.feature_extractor = FeatureExtractor()
+
+        self.hyper_encoder = HyperEncoder()
+        self.hyper_decoder = HyperDecoder()
+        self.temporal_prior_encoder = ResidualBlockWithStride2(g_ch_d, g_ch_y * 2)
+        self.y_prior_fusion = PriorFusion()
+        self.y_spatial_prior = SpatialPrior()
+        self.decoder = Decoder()
+        self.recon_generation_net = ReconGeneration()
+
+        self.q_decoder = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_d, 1, 1)))
+        self.q_feature = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_d, 1, 1)))
+        self.q_recon = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_recon, 1, 1)))
+
+        # Strictly freeze all pretrained decoder & entropy-model weights
+        self.freeze_pretrained()
+
+        # Trainable post-decoding detail refinement module
+        self.refinement_net = RefinementNet(
+            in_channels=3,
+            mid_channels=refine_channels,
+            num_blocks=refine_blocks,
+        )
+
+        # Decoder-side Decoded Picture Buffer (DPB)
+        self.dpb: List[RefFrame] = []
+        self.max_dpb_size = 1
+        self.curr_poc = 0
+
+    def freeze_pretrained(self) -> None:
+        """Strictly freeze all official DCVC-RT pretrained parameters."""
+        for name in self._FROZEN_SUBMODULE_NAMES:
+            mod = getattr(self, name)
+            mod.eval()
+            for p in mod.parameters():
+                p.requires_grad_(False)
+        for name in self._FROZEN_PARAM_NAMES:
+            p = getattr(self, name)
+            p.requires_grad_(False)
+
+    def frozen_named_parameters(self) -> Iterator[Tuple[str, nn.Parameter]]:
+        """Yield `(name, param)` for every frozen pretrained parameter."""
+        for name, param in self.named_parameters():
+            if not name.startswith("refinement_net."):
+                yield name, param
+
+    def train(self, mode: bool = True):
+        """Keep frozen pretrained submodules in eval mode; toggle only RefinementNet."""
+        super().train(mode)
+        for name in self._FROZEN_SUBMODULE_NAMES:
+            getattr(self, name).eval()
+        self.refinement_net.train(mode)
+        return self
+
+    def load_pretrained_dmc(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        """Load official DCVC-RT `DMC` checkpoint (dropping original encoder keys)."""
+        filtered = {
+            k: v
+            for k, v in state_dict.items()
+            if not k.startswith("encoder.") and k != "q_encoder"
+        }
+        missing, unexpected = self.load_state_dict(filtered, strict=False)
+        non_refine_missing = [k for k in missing if not k.startswith("refinement_net.")]
+        if non_refine_missing or unexpected:
+            raise RuntimeError(
+                f"Pretrained DMC checkpoint mismatch! "
+                f"Missing non-refinement keys: {non_refine_missing}, "
+                f"Unexpected keys: {unexpected}"
+            )
+        self.freeze_pretrained()
+
+    # ----- DPB management (mirrors DMC) -----
+
+    def reset_ref_feature(self) -> None:
+        if len(self.dpb) > 0:
+            self.dpb[0].feature = None
+
+    def add_ref_frame(
+        self,
+        feature: Optional[torch.Tensor] = None,
+        frame: Optional[torch.Tensor] = None,
+        increase_poc: bool = True,
+    ) -> None:
+        ref_frame = RefFrame()
+        ref_frame.poc = self.curr_poc
+        ref_frame.frame = frame
+        ref_frame.feature = feature
+        if len(self.dpb) >= self.max_dpb_size:
+            self.dpb.pop(-1)
+        self.dpb.insert(0, ref_frame)
+        if increase_poc:
+            self.curr_poc += 1
+
+    def clear_dpb(self) -> None:
+        self.dpb.clear()
+
+    def set_curr_poc(self, poc: int) -> None:
+        self.curr_poc = poc
+
+    def shift_qp(self, qp: int, fa_idx: int) -> int:
+        return qp + self.qp_shift[fa_idx]
+
+    def apply_feature_adaptor_from_dpb(self, dpb: List[RefFrame]) -> torch.Tensor:
+        if dpb[0].feature is None:
+            return self.feature_adaptor_i(F.pixel_unshuffle(dpb[0].frame, 8))
+        return self.feature_adaptor_p(dpb[0].feature)
+
+    def apply_feature_adaptor(self) -> torch.Tensor:
+        return self.apply_feature_adaptor_from_dpb(self.dpb)
+
+    def extract_context(
+        self,
+        ref_frame: Optional[torch.Tensor],
+        ref_feature: Optional[torch.Tensor],
+        qp: Union[int, torch.Tensor],
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Extract frozen DCVC-RT temporal context `(ctx, ctx_t)`."""
+        if ref_feature is not None:
+            B = ref_feature.shape[0]
+            device = ref_feature.device
+        elif ref_frame is not None:
+            B = ref_frame.shape[0]
+            device = ref_frame.device
+        else:
+            raise ValueError("Either ref_frame or ref_feature must be provided.")
+
+        with torch.amp.autocast(device_type=device.type, enabled=(dtype != torch.float32)):
+            if ref_feature is not None:
+                feat = self.feature_adaptor_p(ref_feature.to(dtype=dtype))
+            else:
+                feat = self.feature_adaptor_i(F.pixel_unshuffle(ref_frame.to(dtype=dtype), 8))
+
+            q_feat = _select_q_param(self.q_feature, qp, B, device, dtype)
+            ctx, ctx_t = self.feature_extractor(feat, q_feat)
+        return ctx, ctx_t
+
+    def res_prior_param_decoder(self, z_hat: torch.Tensor, ctx_t: torch.Tensor) -> torch.Tensor:
+        hierarchical_params = self.hyper_decoder(z_hat)
+        temporal_params = self.temporal_prior_encoder(ctx_t)
+        _, _, H, W = temporal_params.shape
+        hierarchical_params = hierarchical_params[:, :, :H, :W].contiguous()
+        params = self.y_prior_fusion(torch.cat((hierarchical_params, temporal_params), dim=1))
+        return params
+
+    def get_recon_and_feature(
+        self,
+        y_hat: torch.Tensor,
+        ctx: torch.Tensor,
+        q_decoder: torch.Tensor,
+        q_recon: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        feature = self.decoder(y_hat, ctx, q_decoder)
+        x_hat_raw = self.recon_generation_net(feature, q_recon)
+        return x_hat_raw, feature
+
+    def prepare_feature_adaptor_i_on_dpb(self, dpb: List[RefFrame], last_qp: int) -> None:
+        if len(dpb) > 0 and dpb[0].frame is None:
+            dtype = dpb[0].feature.dtype
+            q_recon = self.q_recon[last_qp : last_qp + 1].to(dtype=dtype)
+            dpb[0].frame = self.recon_generation_net(dpb[0].feature, q_recon).clamp_(0.0, 1.0)
+            dpb[0].feature = None
+
+    def entropy_bottleneck_differentiable(
+        self,
+        y: torch.Tensor,
+        ctx_t: torch.Tensor,
+        qp: Union[int, torch.Tensor],
+        frame_hw: Tuple[int, int],
+        use_noise: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """Differentiable entropy model forced strictly in float32.
+
+        Computes quantized `y_hat` (via STE) and exact differentiable bitrate
+        estimates `bpp_y`, `bpp_z`, and total `bpp`.
+        """
+        device = y.device
+        B = y.shape[0]
+        H_img, W_img = frame_hw
+        num_pixels = float(B * H_img * W_img)
+
+        # Strictly disable autocast and enforce float32 for entropy modeling
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            y_f32 = y.float()
+            ctx_t_f32 = ctx_t.float()
+
+            # 1. Hyperprior z
+            hyper_inp = self.pad_for_y(y_f32)
+            z = self.hyper_encoder(hyper_inp)
+            z_hat = _ste_round_clamp(z, -128.0, 127.0)
+            if use_noise and self.training:
+                z_tilde = z + torch.empty_like(z).uniform_(-0.5, 0.5)
+            else:
+                z_tilde = z_hat
+
+            qp_index = _qp_to_index_tensor(qp, B, device)
+            z_prob = self.bit_estimator_z(z_tilde + 0.5, qp_index) - self.bit_estimator_z(
+                z_tilde - 0.5, qp_index
+            )
+            z_prob = torch.clamp(z_prob, min=1e-6)
+            bits_z = -torch.log2(z_prob)
+
+            # 2. Prior fusion + 2-step checkerboard spatial prior for y
+            params = self.res_prior_param_decoder(z_hat, ctx_t_f32)
+            q_dec, scales, means = params.chunk(3, dim=1)
+            q_dec = torch.clamp_min(q_dec, 0.5)
+            q_enc = torch.reciprocal(q_dec)
+            y_scaled = y_f32 * q_enc
+
+            _, C, H_y, W_y = y_scaled.shape
+            mask_0, mask_1 = self.get_mask_2x(B, C, H_y, W_y, torch.float32, device)
+
+            # Step 0 (mask_0)
+            means_0 = means * mask_0
+            scales_0 = scales * mask_0
+            y_res_0 = (y_scaled - means_0) * mask_0
+            y_q_0 = _ste_round_clamp(y_res_0, -128.0, 127.0) * mask_0
+            y_hat_0 = (y_q_0 + means_0) * mask_0
+
+            # Step 1 (mask_1) conditioned on y_hat_0
+            cat_params = torch.cat((y_hat_0, params), dim=1)
+            scales_1_full, means_1_full = self.y_spatial_prior(cat_params).chunk(2, dim=1)
+            means_1 = means_1_full * mask_1
+            scales_1 = scales_1_full * mask_1
+            y_res_1 = (y_scaled - means_1) * mask_1
+            y_q_1 = _ste_round_clamp(y_res_1, -128.0, 127.0) * mask_1
+            y_hat_1 = (y_q_1 + means_1) * mask_1
+
+            y_hat = (y_hat_0 + y_hat_1) * q_dec
+
+            # Exact Gaussian likelihood in float32 using erfc tail formulation
+            y_res = y_res_0 + y_res_1
+            if use_noise and self.training:
+                y_res_tilde = y_res + torch.empty_like(y_res).uniform_(-0.5, 0.5)
+            else:
+                y_res_tilde = y_q_0 + y_q_1
+
+            scales_hat = torch.clamp(
+                scales_0 + scales_1,
+                min=self.gaussian_encoder.scale_min,
+                max=self.gaussian_encoder.scale_max,
+            )
+            abs_y = torch.abs(y_res_tilde)
+            inv_std = 1.0 / (scales_hat * math.sqrt(2.0))
+            upper = 0.5 * torch.erfc((abs_y - 0.5) * inv_std)
+            lower = 0.5 * torch.erfc((abs_y + 0.5) * inv_std)
+            y_prob = torch.clamp(upper - lower, min=1e-6)
+            bits_y = -torch.log2(y_prob)
+
+            bpp_y = bits_y.sum() / num_pixels
+            bpp_z = bits_z.sum() / num_pixels
+            bpp = bpp_y + bpp_z
+
+        return {
+            "y_hat": y_hat,
+            "z_hat": z_hat,
+            "bpp_y": bpp_y,
+            "bpp_z": bpp_z,
+            "bpp": bpp,
+        }
+
+    def forward_decode_latent(
+        self,
+        y_hat: torch.Tensor,
+        ctx: torch.Tensor,
+        qp: Union[int, torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode quantized latent `y_hat` + refine with `RefinementNet`."""
+        B = y_hat.shape[0]
+        device = y_hat.device
+        dtype = y_hat.dtype
+        q_dec = _select_q_param(self.q_decoder, qp, B, device, dtype)
+        q_recon = _select_q_param(self.q_recon, qp, B, device, dtype)
+
+        with torch_ops_context():
+            feature = self.decoder.forward_torch(y_hat, ctx, q_dec)
+            x_hat_raw = self.recon_generation_net.forward_torch(feature, q_recon)
+
+        x_hat_refined = self.refinement_net(x_hat_raw)
+        if not self.training:
+            x_hat_refined = torch.clamp(x_hat_refined, 0.0, 1.0)
+        return x_hat_refined, x_hat_raw, feature
+
+    def forward(
+        self,
+        y_hat: torch.Tensor,
+        ref_frame: Optional[torch.Tensor] = None,
+        ref_feature: Optional[torch.Tensor] = None,
+        z_hat: Optional[torch.Tensor] = None,
+        qp: Union[int, torch.Tensor] = 32,
+    ) -> torch.Tensor:
+        """Full CloudDecoder forward (used for standalone inference & MAC profiling).
+
+        Runs frozen feature extraction, hyperprior/spatial prior decoding,
+        frozen frame reconstruction, and `RefinementNet`.
+        """
+        device = y_hat.device
+        dtype = y_hat.dtype
+        B, _, H_y, W_y = y_hat.shape
+
+        if ref_frame is None and ref_feature is None:
+            ref_frame = torch.zeros((B, 3, H_y * 16, W_y * 16), device=device, dtype=dtype)
+        if z_hat is None:
+            z_h = (H_y + 3) // 4
+            z_w = (W_y + 3) // 4
+            z_hat = torch.zeros((B, g_ch_z, z_h, z_w), device=device, dtype=dtype)
+
+        with torch_ops_context():
+            ctx, ctx_t = self.extract_context(ref_frame, ref_feature, qp, dtype=dtype)
+            params = self.res_prior_param_decoder(z_hat, ctx_t)
+            _ = self.y_spatial_prior(torch.cat((y_hat, params), dim=1))
+            x_hat_refined, _, _ = self.forward_decode_latent(y_hat, ctx, qp)
+        return x_hat_refined
+
+    @torch.no_grad()
+    def decompress(self, bit_stream: bytes, sps: Dict, qp: int) -> Dict[str, torch.Tensor]:
+        """Decompress actual `.bin` rANS bitstream strictly in float32 + RefinementNet."""
+        dtype = torch.float32
+        device = next(self.parameters()).device
+
+        with torch_ops_context():
+            q_decoder = self.q_decoder[qp : qp + 1].to(device=device, dtype=dtype)
+            q_feature = self.q_feature[qp : qp + 1].to(device=device, dtype=dtype)
+            q_recon = self.q_recon[qp : qp + 1].to(device=device, dtype=dtype)
+
+            self.entropy_coder.set_use_two_entropy_coders(sps["ec_part"] == 1)
+            self.entropy_coder.set_stream(bit_stream)
+            z_size = self.get_downsampled_shape(sps["height"], sps["width"], 64)
+            self.bit_estimator_z.decode_z(z_size, qp)
+
+            feature = self.apply_feature_adaptor().to(dtype=dtype)
+            c1, ctx_t = self.feature_extractor.forward_part1(feature, q_feature)
+
+            z_hat = self.bit_estimator_z.get_z(z_size, device, dtype)
+            params = self.res_prior_param_decoder(z_hat, ctx_t)
+            infos = self.decompress_prior_2x_part1(params)
+
+            ctx = self.feature_extractor.forward_part2(c1)
+            y_hat = self.decompress_prior_2x_part2(params, self.y_spatial_prior, infos)
+
+            x_hat_raw, dec_feature = self.get_recon_and_feature(y_hat, ctx, q_decoder, q_recon)
+
+            # Store unrefined x_hat_raw & dec_feature in DPB to guarantee zero drift
+            # against encoder-side DPB when reset_interval (use_ada_i) triggers.
+            self.add_ref_frame(dec_feature, x_hat_raw)
+
+            x_hat_refined = torch.clamp(self.refinement_net(x_hat_raw), 0.0, 1.0)
+
+        return {
+            "x_hat": x_hat_refined,
+            "x_hat_raw": x_hat_raw,
+            "y_hat": y_hat,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Full AsymmetricDCVC Wrapper (Decoupled EdgeEncoder + CloudDecoder)
+# ---------------------------------------------------------------------------
+
+
+class AsymmetricDCVC(nn.Module):
+    """End-to-end Asymmetric Neural Video Codec combining `EdgeEncoder` & `CloudDecoder`.
+
+    - Only `edge_encoder` and `cloud_decoder.refinement_net` are trainable.
+    - All official DCVC-RT decoder & entropy-model weights inside `cloud_decoder`
+      are strictly frozen (`requires_grad=False`) and 100% bitstream-compatible.
+    - Maintains separate encoder/decoder DPBs so sequential or interleaved
+      `.bin` compression and decompression never interfere with each other.
+    """
+
+    def __init__(
+        self,
+        channel_scale: float = 0.5,
+        refine_channels: int = 32,
+        refine_blocks: int = 4,
+    ):
+        super().__init__()
+        self.edge_encoder = EdgeEncoder(channel_scale=channel_scale)
+        self.cloud_decoder = CloudDecoder(
+            refine_channels=refine_channels,
+            refine_blocks=refine_blocks,
+        )
+        # Dedicated encoder-side DPB (decoupled from cloud_decoder.dpb)
+        self.enc_dpb: List[RefFrame] = []
+        self.max_dpb_size = 1
+        self.enc_curr_poc = 0
+
+    @staticmethod
+    def get_qp_num() -> int:
+        return CompressionModel.get_qp_num()
+
+    @staticmethod
+    def get_padding_size(height: int, width: int, p: int = 16) -> Tuple[int, int]:
+        return CompressionModel.get_padding_size(height, width, p)
+
+    def load_pretrained_dmc(self, state_dict: Dict[str, torch.Tensor], warm_start_qp: bool = True) -> None:
+        """Load official DCVC-RT `DMC` weights into frozen CloudDecoder."""
+        self.cloud_decoder.load_pretrained_dmc(state_dict)
+        if warm_start_qp:
+            self.edge_encoder.init_qp_from_pretrained_dmc(state_dict)
+
+    def trainable_parameters(self) -> List[nn.Parameter]:
+        """Return strictly the trainable parameters (`EdgeEncoder` + `RefinementNet`)."""
+        params = list(self.edge_encoder.parameters()) + list(
+            self.cloud_decoder.refinement_net.parameters()
+        )
+        return [p for p in params if p.requires_grad]
+
+    def frozen_named_parameters(self) -> Iterator[Tuple[str, nn.Parameter]]:
+        return self.cloud_decoder.frozen_named_parameters()
+
+    def get_student_state_dict(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Export only the trainable student modules for compact checkpointing."""
+        return {
+            "edge_encoder": self.edge_encoder.state_dict(),
+            "refinement_net": self.cloud_decoder.refinement_net.state_dict(),
+        }
+
+    def load_student_state_dict(self, student_ckpt: Dict[str, Dict[str, torch.Tensor]]) -> None:
+        """Load trained student weights (`edge_encoder` + `refinement_net`)."""
+        if "edge_encoder" in student_ckpt:
+            self.edge_encoder.load_state_dict(student_ckpt["edge_encoder"], strict=True)
+        if "refinement_net" in student_ckpt:
+            self.cloud_decoder.refinement_net.load_state_dict(
+                student_ckpt["refinement_net"], strict=True
+            )
+        self.cloud_decoder.freeze_pretrained()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.edge_encoder.train(mode)
+        self.cloud_decoder.train(mode)
+        return self
+
+    def update(self, force_zero_thres: Optional[float] = None) -> None:
+        """Build rANS CDF tables in float32 on the frozen entropy model."""
+        self.cloud_decoder.update(force_zero_thres=force_zero_thres)
+
+    def set_use_two_entropy_coders(self, use_two_entropy_coders: bool) -> None:
+        self.cloud_decoder.set_use_two_entropy_coders(use_two_entropy_coders)
+
+    # ----- Synchronized & independent DPB helpers -----
+
+    def clear_enc_dpb(self) -> None:
+        self.enc_dpb.clear()
+
+    def clear_dec_dpb(self) -> None:
+        self.cloud_decoder.clear_dpb()
+
+    def clear_dpb(self) -> None:
+        self.clear_enc_dpb()
+        self.clear_dec_dpb()
+
+    def set_curr_poc(self, poc: int) -> None:
+        self.enc_curr_poc = poc
+        self.cloud_decoder.set_curr_poc(poc)
+
+    def add_enc_ref_frame(
+        self,
+        feature: Optional[torch.Tensor] = None,
+        frame: Optional[torch.Tensor] = None,
+        increase_poc: bool = True,
+    ) -> None:
+        ref = RefFrame()
+        ref.poc = self.enc_curr_poc
+        ref.frame = frame
+        ref.feature = feature
+        if len(self.enc_dpb) >= self.max_dpb_size:
+            self.enc_dpb.pop(-1)
+        self.enc_dpb.insert(0, ref)
+        if increase_poc:
+            self.enc_curr_poc += 1
+
+    def add_dec_ref_frame(
+        self,
+        feature: Optional[torch.Tensor] = None,
+        frame: Optional[torch.Tensor] = None,
+        increase_poc: bool = True,
+    ) -> None:
+        self.cloud_decoder.add_ref_frame(feature=feature, frame=frame, increase_poc=increase_poc)
+
+    def add_ref_frame(
+        self,
+        feature: Optional[torch.Tensor] = None,
+        frame: Optional[torch.Tensor] = None,
+        increase_poc: bool = True,
+    ) -> None:
+        self.add_enc_ref_frame(feature=feature, frame=frame, increase_poc=increase_poc)
+        self.add_dec_ref_frame(feature=feature, frame=frame, increase_poc=increase_poc)
+
+    def prepare_feature_adaptor_i(self, last_qp: int) -> None:
+        self.cloud_decoder.prepare_feature_adaptor_i_on_dpb(self.enc_dpb, last_qp)
+
+    def reset_dec_ref_feature(self) -> None:
+        self.cloud_decoder.reset_ref_feature()
+
+    def shift_qp(self, qp: int, fa_idx: int) -> int:
+        return self.cloud_decoder.shift_qp(qp, fa_idx)
+
+    # ----- Differentiable Forward Pass (Stage 1 KD & Stage 2 RD Training) -----
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ref_frame: Optional[torch.Tensor] = None,
+        ref_feature: Optional[torch.Tensor] = None,
+        qp: Union[int, torch.Tensor] = 32,
+        use_noise: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """Differentiable end-to-end forward pass supporting bfloat16 autocast.
+
+        - Backbone (`EdgeEncoder`, `Decoder`, `ReconGeneration`, `RefinementNet`)
+          runs under the caller's autocast context (e.g., `bfloat16`).
+        - Entropy model (`hyper_encoder`, `hyper_decoder`, `temporal_prior_encoder`,
+          `y_prior_fusion`, `y_spatial_prior`, `bit_estimator_z`, Gaussian CDF)
+          is strictly forced to `float32`.
+        """
+        orig_h, orig_w = x.shape[-2], x.shape[-1]
+        pad_r, pad_b = self.get_padding_size(orig_h, orig_w, 16)
+        x_in = replicate_pad(x, pad_b, pad_r) if (pad_r > 0 or pad_b > 0) else x
+
+        ref_frame_in = ref_frame
+        if ref_frame_in is not None and (pad_r > 0 or pad_b > 0):
+            ref_frame_in = replicate_pad(ref_frame_in, pad_b, pad_r)
+
+        with torch_ops_context():
+            # 1. Lightweight EdgeEncoder -> latent y (exact shape: B x 128 x H_pad/16 x W_pad/16)
+            y = self.edge_encoder(
+                x_in,
+                ref_frame=ref_frame_in,
+                ref_feature=ref_feature,
+                qp=qp,
+            )
+
+            # 2. Frozen context extraction (no gradients needed into frozen context weights)
+            with torch.no_grad():
+                ctx, ctx_t = self.cloud_decoder.extract_context(
+                    ref_frame=ref_frame_in,
+                    ref_feature=ref_feature,
+                    qp=qp,
+                    dtype=torch.float32,
+                )
+
+            # 3. Entropy Model strictly in float32
+            ent_out = self.cloud_decoder.entropy_bottleneck_differentiable(
+                y=y,
+                ctx_t=ctx_t,
+                qp=qp,
+                frame_hw=(orig_h, orig_w),
+                use_noise=use_noise,
+            )
+
+            # 4. Frozen Decoder + ReconGeneration + Trainable RefinementNet
+            # Match autocast dtype if active, else float32
+            x_hat_refined, x_hat_raw, dec_feature = self.cloud_decoder.forward_decode_latent(
+                y_hat=ent_out["y_hat"],
+                ctx=ctx,
+                qp=qp,
+            )
+
+        if pad_r > 0 or pad_b > 0:
+            x_hat_refined = x_hat_refined[:, :, :orig_h, :orig_w]
+            x_hat_raw = x_hat_raw[:, :, :orig_h, :orig_w]
+
+        return {
+            "y": y,
+            "y_hat": ent_out["y_hat"],
+            "z_hat": ent_out["z_hat"],
+            "bpp_y": ent_out["bpp_y"],
+            "bpp_z": ent_out["bpp_z"],
+            "bpp": ent_out["bpp"],
+            "x_hat_raw": x_hat_raw,
+            "x_hat": x_hat_refined,
+            "feature": dec_feature,
+        }
+
+    # ----- Real `.bin` Bitstream Compression & Decompression -----
+
+    @torch.no_grad()
+    def compress(
+        self,
+        x: torch.Tensor,
+        qp: int,
+        fp16_encoder: bool = False,
+    ) -> Dict[str, Union[bytes, torch.Tensor]]:
+        """Compress padded frame `x` into a DCVC-RT-compatible rANS bitstream.
+
+        When `fp16_encoder=True`, `EdgeEncoder` executes strictly in `float16`,
+        and the resulting latent `y` is cast to `float32` right before entering
+        the frozen `float32` Entropy Model to guarantee zero cross-precision
+        bitstream divergence against `float32` `CloudDecoder.decompress()`.
+        """
+        device = x.device
+        ref = self.enc_dpb[0]
+
+        with torch_ops_context():
+            # 1. EdgeEncoder (FP16 or FP32)
+            if fp16_encoder:
+                enc_dtype = torch.float16
+                if next(self.edge_encoder.parameters()).dtype != enc_dtype:
+                    self.edge_encoder.to(dtype=enc_dtype)
+                x_enc = x.to(dtype=enc_dtype)
+                ref_frame_enc = ref.frame.to(dtype=enc_dtype) if ref.frame is not None else None
+                ref_feat_enc = ref.feature.to(dtype=enc_dtype) if ref.feature is not None else None
+            else:
+                enc_dtype = torch.float32
+                if next(self.edge_encoder.parameters()).dtype != enc_dtype:
+                    self.edge_encoder.to(dtype=enc_dtype)
+                x_enc = x.to(dtype=enc_dtype)
+                ref_frame_enc = ref.frame.to(dtype=enc_dtype) if ref.frame is not None else None
+                ref_feat_enc = ref.feature.to(dtype=enc_dtype) if ref.feature is not None else None
+
+            y_raw = self.edge_encoder(
+                x_enc,
+                ref_frame=ref_frame_enc,
+                ref_feature=ref_feat_enc,
+                qp=qp,
+            )
+
+            # 2. Frozen Entropy Model strictly in float32
+            y = y_raw.to(dtype=torch.float32)
+            q_decoder = self.cloud_decoder.q_decoder[qp : qp + 1].to(device=device, dtype=torch.float32)
+            q_feature = self.cloud_decoder.q_feature[qp : qp + 1].to(device=device, dtype=torch.float32)
+
+            feature_ctx = self.cloud_decoder.apply_feature_adaptor_from_dpb(self.enc_dpb).to(
+                dtype=torch.float32
+            )
+            ctx, ctx_t = self.cloud_decoder.feature_extractor(feature_ctx, q_feature)
+
+            hyper_inp = self.cloud_decoder.pad_for_y(y)
+            z = self.cloud_decoder.hyper_encoder(hyper_inp)
+            z_hat, z_hat_write = round_and_to_int8(z)
+
+            params = self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t)
+            y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
+                y, params, self.cloud_decoder.y_spatial_prior
+            )
+
+            # Update encoder-side DPB using frozen decoder feature (exact match with CloudDecoder)
+            feature_next = self.cloud_decoder.decoder(y_hat, ctx, q_decoder)
+
+            # rANS Bitstream Encoding (CPU arithmetic coder)
+            self.cloud_decoder.entropy_coder.reset()
+            self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
+            self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
+            self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
+            self.cloud_decoder.entropy_coder.flush()
+            bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
+
+            if device.type == "cuda":
+                torch.cuda.synchronize(device=device)
+
+            self.add_enc_ref_frame(feature_next, None)
+
+        return {
+            "bit_stream": bit_stream,
+            "y": y,
+            "y_hat": y_hat,
+        }
+
+    @torch.no_grad()
+    def decompress(self, bit_stream: bytes, sps: Dict, qp: int) -> Dict[str, torch.Tensor]:
+        """Decompress `.bin` bitstream using CloudDecoder (float32) + RefinementNet."""
+        return self.cloud_decoder.decompress(bit_stream=bit_stream, sps=sps, qp=qp)
+
+
+# ---------------------------------------------------------------------------
+# Teacher Helper for Official Pretrained DCVC-RT `DMC`
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def teacher_encode_latent(
+    teacher_dmc: DMC,
+    x: torch.Tensor,
+    ref_frame: Optional[torch.Tensor] = None,
+    ref_feature: Optional[torch.Tensor] = None,
+    qp: Union[int, torch.Tensor] = 32,
+) -> Dict[str, torch.Tensor]:
+    """Run frozen official DCVC-RT `DMC` encoder to obtain ground-truth `y_teacher`.
+
+    Supports arbitrary batch sizes (`B >= 1`) and scalar or batched `qp`.
+    """
+    orig_h, orig_w = x.shape[-2], x.shape[-1]
+    pad_r, pad_b = CompressionModel.get_padding_size(orig_h, orig_w, 16)
+    x_in = replicate_pad(x, pad_b, pad_r) if (pad_r > 0 or pad_b > 0) else x
+
+    ref_frame_in = ref_frame
+    if ref_frame_in is not None and (pad_r > 0 or pad_b > 0):
+        ref_frame_in = replicate_pad(ref_frame_in, pad_b, pad_r)
+
+    B = x_in.shape[0]
+    device = x_in.device
+    dtype = torch.float32
+
+    q_encoder = _select_q_param(teacher_dmc.q_encoder, qp, B, device, dtype)
+    q_feature = _select_q_param(teacher_dmc.q_feature, qp, B, device, dtype)
+
+    with torch_ops_context(), torch.amp.autocast(device_type=device.type, enabled=False):
+        x_f32 = x_in.to(dtype=dtype)
+        if ref_feature is not None:
+            feat = teacher_dmc.feature_adaptor_p(ref_feature.to(dtype=dtype))
+        elif ref_frame_in is not None:
+            feat = teacher_dmc.feature_adaptor_i(F.pixel_unshuffle(ref_frame_in.to(dtype=dtype), 8))
+        else:
+            feat = teacher_dmc.feature_adaptor_i(F.pixel_unshuffle(x_f32, 8))
+
+        ctx, ctx_t = teacher_dmc.feature_extractor(feat, q_feature)
+        y_teacher = teacher_dmc.encoder.forward_torch(
+            F.pixel_unshuffle(x_f32, 8), ctx, q_encoder
+        )
+
+    return {
+        "y_teacher": y_teacher,
+        "ctx": ctx,
+        "ctx_t": ctx_t,
+    }
