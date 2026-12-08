@@ -75,7 +75,7 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "cloud_arch": "移除慢速 1080p 像素域 Refinement; 改為 1/8 特徵域 QP-Aware FeatureRefinementNet (FiLM + 4x NAFBlock @256ch)",
         "freeze_policy": "S1: 僅訓 EdgeEncoder; S2: 解凍 decoder + recon_generation_net + y_prior_fusion + y_spatial_prior (差異化 LR 2e-5, 維持 FP32 熵邊界)",
         "loss_and_train": "S1: Latent KD (seq=3); S2: YUV 6:1:1 加權 MSE + 指數時域 P-frame 權重 τ=1.2 (MobileNVC) + 完整 seq_len=7 (Vimeo-90K)",
-        "dataset_epochs": "Vimeo-90K (64,612 clips, 256x256) | S1:5 Ep (seq=3) + S2:15 Ep (seq=7)",
+        "dataset_epochs": "Vimeo-90K (64,612 clips, 256x256) | S1:5 Ep (seq=3) + S2:12 Ep (seq=7)",
         "train_hours": "Running",
         "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.2/Asymmetric_DCVC-RT_v.2_stage2_best.pth",
         "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.2/",

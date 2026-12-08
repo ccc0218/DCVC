@@ -120,8 +120,49 @@ def parse_args() -> argparse.Namespace:
         help="Training colorspace (`ycbcr` matches official DCVC-RT pretrained weights).",
     )
     parser.add_argument("--channel_scale", type=float, default=0.5, help="EdgeEncoder channel ratio.")
+    parser.add_argument(
+        "--y_mid_channels",
+        type=int,
+        default=0,
+        help="Optional override for EdgeContextualEncoder bottleneck channels before out_proj (0=auto, v.2=96).",
+    )
+    parser.add_argument(
+        "--refine_mode",
+        type=str,
+        choices=["pixel", "feature"],
+        default="pixel",
+        help="Refinement mode: 'pixel' (v.1 1080p pixel-space) or 'feature' (v.2 1/8-res QP-aware feature-space).",
+    )
     parser.add_argument("--refine_channels", type=int, default=32, help="RefinementNet hidden channels.")
     parser.add_argument("--refine_blocks", type=int, default=4, help="Number of NAFBlocks in RefinementNet.")
+    parser.add_argument(
+        "--unfreeze_cloud",
+        action="store_true",
+        help="Unfreeze CloudDecoder synthesis & entropy priors in Stage 2 (v.2 joint fine-tuning).",
+    )
+    parser.add_argument(
+        "--cloud_lr",
+        type=float,
+        default=2e-5,
+        help="Differential learning rate for unfrozen CloudDecoder parameters.",
+    )
+    parser.add_argument(
+        "--yuv611_loss",
+        action="store_true",
+        help="Use YUV 6:1:1 weighted MSE distortion (MobileNVC Eq. 4) instead of 1:1:1.",
+    )
+    parser.add_argument(
+        "--temporal_tau",
+        type=float,
+        default=1.0,
+        help="Exponential P-frame loss modulation factor tau (MobileNVC Tab. 3: 1.2; 1.0=equal weights).",
+    )
+    parser.add_argument(
+        "--version_name",
+        type=str,
+        default="",
+        help="Optional version prefix for checkpoints/logs (e.g., Asymmetric_DCVC-RT_v.2).",
+    )
     parser.add_argument("--num_workers", type=int, default=4, help="DataLoader workers.")
     parser.add_argument(
         "--use_thread_loader",
@@ -381,6 +422,8 @@ def run_train_step(
     lambda_min: float,
     lambda_max: float,
     use_bf16: bool,
+    yuv611_loss: bool = False,
+    temporal_tau: float = 1.0,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1 or Stage 2.
 
@@ -400,6 +443,11 @@ def run_train_step(
     ref_frame: Optional[torch.Tensor] = clip[:, 0]
     ref_feature: Optional[torch.Tensor] = None
     num_p_frames = T - 1
+
+    # Normalized exponential P-frame weights w_t = tau^(t-1) (MobileNVC Sec. 3.3)
+    raw_weights = [float(temporal_tau) ** i for i in range(num_p_frames)]
+    w_sum = sum(raw_weights)
+    frame_weights = [w / w_sum for w in raw_weights]
 
     for t in range(1, T):
         x_gt = clip[:, t]
@@ -438,7 +486,15 @@ def run_train_step(
         x_gt_f32 = x_gt.float()
         bpp = s_out["bpp"].float()
 
-        mse_per_sample = (x_hat - x_gt_f32).pow(2).mean(dim=(1, 2, 3))
+        diff_sq = (x_hat - x_gt_f32).pow(2)
+        if yuv611_loss:
+            # YUV 6:1:1 weighted MSE matching YUV420 PSNR evaluation (MobileNVC Eq. 4)
+            mse_y = diff_sq[:, 0].mean(dim=(1, 2))
+            mse_u = diff_sq[:, 1].mean(dim=(1, 2))
+            mse_v = diff_sq[:, 2].mean(dim=(1, 2))
+            mse_per_sample = (6.0 * mse_y + mse_u + mse_v) / 8.0
+        else:
+            mse_per_sample = diff_sq.mean(dim=(1, 2, 3))
         mse_x = mse_per_sample.mean()
 
         if stage == 1:
@@ -455,7 +511,7 @@ def run_train_step(
             )
             step_loss = bpp + (lam * mse_per_sample).mean()
 
-        total_loss = total_loss + step_loss / num_p_frames
+        total_loss = total_loss + frame_weights[t - 1] * step_loss
         metrics["mse_x"] += mse_x.item()
         metrics["bpp"] += bpp.item()
         psnr_val = 10.0 * math.log10(1.0 / max(mse_x.item(), 1e-10))
@@ -489,10 +545,14 @@ def build_models(
     # Force pure PyTorch ops so autograd, bfloat16, and batch_size > 1 work reliably
     set_customized_cuda_inference(False)
 
+    unfreeze_now = bool(args.unfreeze_cloud and args.stage == 2)
     student = AsymmetricDCVC(
         channel_scale=args.channel_scale,
+        y_mid_channels=args.y_mid_channels if args.y_mid_channels > 0 else None,
         refine_channels=args.refine_channels,
         refine_blocks=args.refine_blocks,
+        refine_mode=args.refine_mode,
+        unfreeze_cloud=unfreeze_now,
     )
 
     state_dict = None
@@ -515,7 +575,7 @@ def build_models(
             student.load_student_state_dict(ckpt)
 
     student = student.to(device)
-    student.cloud_decoder.freeze_pretrained()
+    student.cloud_decoder.set_cloud_unfreeze(unfreeze_now)
 
     teacher = None
     if args.stage == 1:
@@ -530,8 +590,9 @@ def build_models(
     trainable_cnt = sum(p.numel() for p in student.trainable_parameters())
     frozen_cnt = sum(p.numel() for _, p in student.frozen_named_parameters())
     print(
-        f"[Model] Trainable params (EdgeEncoder + RefinementNet): {trainable_cnt / 1e6:.3f} M | "
-        f"Frozen params (CloudDecoder + EntropyModel): {frozen_cnt / 1e6:.3f} M"
+        f"[Model] Arch: y_mid={student.edge_encoder.ch_y_mid}, refine={args.refine_mode}({args.refine_channels}ch x{args.refine_blocks}), "
+        f"unfreeze_cloud={unfreeze_now} | "
+        f"Trainable: {trainable_cnt / 1e6:.3f} M | Frozen: {frozen_cnt / 1e6:.3f} M"
     )
     return student, teacher
 
@@ -556,6 +617,11 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
     clip = torch.rand((1, 3, 3, 1080, 1920), device=device, dtype=torch.float32)
 
     for stg in (1, 2):
+        student.cloud_decoder.set_cloud_unfreeze(bool(args.unfreeze_cloud and stg == 2))
+        optimizer = torch.optim.AdamW(
+            student.trainable_param_groups(args.lr, args.cloud_lr),
+            weight_decay=args.weight_decay,
+        )
         student.train()
         optimizer.zero_grad(set_to_none=True)
         loss, metrics = run_train_step(
@@ -568,6 +634,8 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
             lambda_min=args.lambda_min,
             lambda_max=args.lambda_max,
             use_bf16=not args.no_bf16,
+            yuv611_loss=(args.yuv611_loss and stg == 2),
+            temporal_tau=(args.temporal_tau if stg == 2 else 1.0),
         )
         loss.backward()
 
@@ -592,7 +660,8 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
         torch.nn.utils.clip_grad_norm_(student.trainable_parameters(), args.grad_clip)
         optimizer.step()
         print(
-            f"  [PASS] Stage {stg} | loss={metrics['loss']:.6f} | kd_y={metrics['kd_y']:.6f} | "
+            f"  [PASS] Stage {stg} (unfreeze={student.cloud_decoder.unfreeze_cloud}) | "
+            f"loss={metrics['loss']:.6f} | kd_y={metrics['kd_y']:.6f} | "
             f"bpp={metrics['bpp']:.4f} | psnr={metrics['psnr']:.2f} dB | "
             f"frozen_grads=ALL_NONE | trainable_grads=ALL_FINITE"
         )
@@ -652,8 +721,7 @@ def main() -> None:
     print(f"[Data] Found {len(dataset)} video clips ({len(dataloader)} steps/epoch).")
 
     optimizer = torch.optim.AdamW(
-        student.trainable_parameters(),
-        lr=args.lr,
+        student.trainable_param_groups(args.lr, args.cloud_lr),
         weight_decay=args.weight_decay,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -662,6 +730,7 @@ def main() -> None:
         eta_min=args.min_lr,
     )
 
+    file_prefix = args.version_name if args.version_name else "asymmetric"
     best_loss = float("inf")
     history = []
 
@@ -684,6 +753,8 @@ def main() -> None:
                 lambda_min=args.lambda_min,
                 lambda_max=args.lambda_max,
                 use_bf16=not args.no_bf16,
+                yuv611_loss=args.yuv611_loss,
+                temporal_tau=args.temporal_tau,
             )
             loss.backward()
 
@@ -720,6 +791,7 @@ def main() -> None:
         history.append(epoch_summary)
 
         ckpt_payload = {
+            "version_name": args.version_name or "Asymmetric_DCVC-RT_v.1",
             "stage": args.stage,
             "epoch": epoch,
             "student": student.get_student_state_dict(),
@@ -728,22 +800,28 @@ def main() -> None:
             "metrics": epoch_summary,
             "config": {
                 "channel_scale": args.channel_scale,
+                "y_mid_channels": student.edge_encoder.ch_y_mid,
+                "refine_mode": args.refine_mode,
                 "refine_channels": args.refine_channels,
                 "refine_blocks": args.refine_blocks,
+                "unfreeze_cloud": student.cloud_decoder.unfreeze_cloud,
+                "yuv611_loss": args.yuv611_loss,
+                "temporal_tau": args.temporal_tau,
+                "seq_len": args.seq_len,
                 "colorspace": args.colorspace,
             },
         }
-        latest_path = os.path.join(args.save_dir, f"asymmetric_stage{args.stage}_latest.pth")
+        latest_path = os.path.join(args.save_dir, f"{file_prefix}_stage{args.stage}_latest.pth")
         torch.save(ckpt_payload, latest_path)
 
         if epoch_summary["loss"] < best_loss:
             best_loss = epoch_summary["loss"]
-            best_path = os.path.join(args.save_dir, f"asymmetric_stage{args.stage}_best.pth")
+            best_path = os.path.join(args.save_dir, f"{file_prefix}_stage{args.stage}_best.pth")
             torch.save(ckpt_payload, best_path)
             print(f"  -> Saved new best checkpoint: {best_path} (loss={best_loss:.5f})")
 
         with open(
-            os.path.join(args.save_dir, f"train_log_stage{args.stage}.json"),
+            os.path.join(args.save_dir, f"{file_prefix}_train_log_stage{args.stage}.json"),
             "w",
             encoding="utf-8",
         ) as fp:

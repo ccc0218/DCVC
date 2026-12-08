@@ -90,6 +90,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vis_qp", type=int, default=32)
     parser.add_argument("--out_bin_dir", type=str, default="./out_bin/thesis_benchmark")
     parser.add_argument("--thesis_dir", type=str, default="./thesis")
+    parser.add_argument(
+        "--version_name",
+        type=str,
+        default="",
+        help="Optional version prefix for all output artifacts (e.g., Asymmetric_DCVC-RT_v.2).",
+    )
     return parser.parse_args()
 
 
@@ -537,10 +543,18 @@ def eval_asymmetric_qp(
     return res, captured_ref_rgb, captured_raw_rgb
 
 
-def save_training_curves(ckpt_dir: str, out_path: str) -> Optional[str]:
-    s1_path = os.path.join(ckpt_dir, "train_log_stage1.json")
-    s2_path = os.path.join(ckpt_dir, "train_log_stage2.json")
-    if not (os.path.isfile(s1_path) and os.path.isfile(s2_path)):
+def save_training_curves(ckpt_dir: str, out_path: str, version_name: str = "") -> Optional[str]:
+    candidates = [
+        (f"{version_name}_train_log_stage1.json", f"{version_name}_train_log_stage2.json"),
+        ("train_log_stage1.json", "train_log_stage2.json"),
+    ]
+    s1_path = s2_path = ""
+    for f1, f2 in candidates:
+        p1, p2 = os.path.join(ckpt_dir, f1), os.path.join(ckpt_dir, f2)
+        if os.path.isfile(p1) and os.path.isfile(p2):
+            s1_path, s2_path = p1, p2
+            break
+    if not s1_path:
         return None
     with open(s1_path, "r", encoding="utf-8") as f:
         s1 = json.load(f)
@@ -632,12 +646,14 @@ def save_visual_comparison(
     qp: int,
     frame_idx: int,
     vis_dir: str,
+    prefix: str = "",
 ) -> str:
     os.makedirs(vis_dir, exist_ok=True)
-    Image.fromarray(gt_rgb).save(os.path.join(vis_dir, f"kimono_f{frame_idx:02d}_gt.png"))
-    Image.fromarray(orig_rgb).save(os.path.join(vis_dir, f"kimono_f{frame_idx:02d}_dcvcrt_q{qp}.png"))
-    Image.fromarray(asym_rgb).save(os.path.join(vis_dir, f"kimono_f{frame_idx:02d}_asym_q{qp}.png"))
-    Image.fromarray(asym_raw_rgb).save(os.path.join(vis_dir, f"kimono_f{frame_idx:02d}_asym_raw_q{qp}.png"))
+    pfx = f"{prefix}_" if prefix else ""
+    Image.fromarray(gt_rgb).save(os.path.join(vis_dir, f"{pfx}kimono_f{frame_idx:02d}_gt.png"))
+    Image.fromarray(orig_rgb).save(os.path.join(vis_dir, f"{pfx}kimono_f{frame_idx:02d}_dcvcrt_q{qp}.png"))
+    Image.fromarray(asym_rgb).save(os.path.join(vis_dir, f"{pfx}kimono_f{frame_idx:02d}_asym_q{qp}.png"))
+    Image.fromarray(asym_raw_rgb).save(os.path.join(vis_dir, f"{pfx}kimono_f{frame_idx:02d}_asym_raw_q{qp}.png"))
 
     # Detailed crop around the center-left textured region (kimono fabric & foliage)
     y0, x0, ch, cw = 320, 720, 320, 480
@@ -670,7 +686,7 @@ def save_visual_comparison(
         ax.axis("off")
 
     plt.tight_layout()
-    grid_path = os.path.join(vis_dir, f"visual_comparison_kimono_f{frame_idx:02d}_q{qp}.png")
+    grid_path = os.path.join(vis_dir, f"{pfx}visual_comparison_kimono_f{frame_idx:02d}_q{qp}.png")
     plt.savefig(grid_path)
     plt.close()
 
@@ -679,11 +695,11 @@ def save_visual_comparison(
     axes2[0].imshow(err_orig)
     axes2[0].set_title(f"Official DCVC-RT 6x Abs Error (QP={qp})")
     axes2[1].imshow(err_asym)
-    axes2[1].set_title(f"AsymmetricDCVC 6x Abs Error (QP={qp})")
+    axes2[1].set_title(f"{prefix or 'AsymmetricDCVC'} 6x Abs Error (QP={qp})")
     for ax in axes2:
         ax.axis("off")
     plt.tight_layout()
-    plt.savefig(os.path.join(vis_dir, f"error_map_kimono_f{frame_idx:02d}_q{qp}.png"))
+    plt.savefig(os.path.join(vis_dir, f"{pfx}error_map_kimono_f{frame_idx:02d}_q{qp}.png"))
     plt.close()
     return grid_path
 
@@ -810,12 +826,30 @@ def main() -> None:
     i_net.load_state_dict(dmci_sd, strict=True)
     i_net = i_net.to(device).eval()
 
-    student = AsymmetricDCVC(channel_scale=0.5, refine_channels=32, refine_blocks=4)
-    student.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
     if args.student_ckpt and os.path.isfile(args.student_ckpt):
         print(f"[Benchmark] Loading trained student checkpoint: {args.student_ckpt}")
         ckpt = torch.load(args.student_ckpt, map_location="cpu", weights_only=False)
-        student.load_student_state_dict(ckpt["student"] if "student" in ckpt else ckpt)
+        cfg = ckpt.get("config", {}) if isinstance(ckpt, dict) else {}
+        student_sd = ckpt["student"] if (isinstance(ckpt, dict) and "student" in ckpt) else ckpt
+        arch_cfg = student_sd.get("arch_config", {}) if isinstance(student_sd, dict) else {}
+        ch_scale = arch_cfg.get("channel_scale", cfg.get("channel_scale", 0.5))
+        y_mid = arch_cfg.get("y_mid_channels", cfg.get("y_mid_channels", None))
+        ref_ch = arch_cfg.get("refine_channels", cfg.get("refine_channels", 32))
+        ref_blk = arch_cfg.get("refine_blocks", cfg.get("refine_blocks", 4))
+        ref_mode = arch_cfg.get("refine_mode", cfg.get("refine_mode", "pixel"))
+        print(
+            f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
+            f"refine={ref_mode}({ref_ch}ch x{ref_blk})"
+        )
+        student = AsymmetricDCVC(
+            channel_scale=ch_scale,
+            y_mid_channels=y_mid,
+            refine_channels=ref_ch,
+            refine_blocks=ref_blk,
+            refine_mode=ref_mode,
+        )
+        student.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
+        student.load_student_state_dict(student_sd)
     else:
         raise FileNotFoundError(f"Trained student checkpoint not found: {args.student_ckpt}")
     student = student.to(device).eval()
@@ -903,12 +937,14 @@ def main() -> None:
         [r["psnr_db"] for r in asym_results],
     )
 
-    rd_curve_path = os.path.join(args.thesis_dir, "rd_curve_kimono.png")
+    pfx = f"{args.version_name}_" if args.version_name else ""
+    rd_curve_path = os.path.join(args.thesis_dir, f"{pfx}rd_curve_kimono.png")
     save_rd_curve(orig_results, asym_results, rd_curve_path)
 
     train_curve_path = save_training_curves(
         os.path.dirname(args.student_ckpt),
-        os.path.join(args.thesis_dir, "training_curves.png"),
+        os.path.join(args.thesis_dir, f"{pfx}training_curves.png"),
+        version_name=args.version_name,
     )
 
     vis_grid_path = None
@@ -921,9 +957,10 @@ def main() -> None:
             qp=args.vis_qp,
             frame_idx=args.vis_frame_idx,
             vis_dir=vis_dir,
+            prefix=args.version_name,
         )
 
-    md_path = os.path.join(args.thesis_dir, "benchmark_results.md")
+    md_path = os.path.join(args.thesis_dir, f"{pfx}benchmark_results.md")
     write_markdown_report(
         md_path=md_path,
         gpu_name=gpu_name,
@@ -937,7 +974,7 @@ def main() -> None:
         args=args,
     )
 
-    json_path = os.path.join(args.thesis_dir, "benchmark_results.json")
+    json_path = os.path.join(args.thesis_dir, f"{pfx}benchmark_results.json")
     with open(json_path, "w", encoding="utf-8") as fp:
         json.dump(
             {
