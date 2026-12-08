@@ -150,6 +150,8 @@ def compute_bd_rate(
         lr2 = np.log(np.array(r2)[idx2])
         ps2 = np.array(p2)[idx2]
 
+        trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+
         # BD-Rate: integrate log(rate) over overlapping PSNR interval
         p_min = max(ps1.min(), ps2.min())
         p_max = min(ps1.max(), ps2.max())
@@ -158,7 +160,7 @@ def compute_bd_rate(
             f1 = PchipInterpolator(ps1, lr1)
             f2 = PchipInterpolator(ps2, lr2)
             grid = np.linspace(p_min, p_max, 1000)
-            avg_diff = np.trapezoid(f2(grid) - f1(grid), grid) / (p_max - p_min)
+            avg_diff = trapz_fn(f2(grid) - f1(grid), grid) / (p_max - p_min)
             bd_rate = float((math.exp(avg_diff) - 1.0) * 100.0)
 
         # BD-PSNR: integrate PSNR over overlapping log(rate) interval
@@ -169,7 +171,7 @@ def compute_bd_rate(
             g1 = PchipInterpolator(lr1, ps1)
             g2 = PchipInterpolator(lr2, ps2)
             grid = np.linspace(r_min, r_max, 1000)
-            bd_psnr = float(np.trapezoid(g2(grid) - g1(grid), grid) / (r_max - r_min))
+            bd_psnr = float(trapz_fn(g2(grid) - g1(grid), grid) / (r_max - r_min))
 
         return bd_rate, bd_psnr
     except Exception:
@@ -535,6 +537,47 @@ def eval_asymmetric_qp(
     return res, captured_ref_rgb, captured_raw_rgb
 
 
+def save_training_curves(ckpt_dir: str, out_path: str) -> Optional[str]:
+    s1_path = os.path.join(ckpt_dir, "train_log_stage1.json")
+    s2_path = os.path.join(ckpt_dir, "train_log_stage2.json")
+    if not (os.path.isfile(s1_path) and os.path.isfile(s2_path)):
+        return None
+    with open(s1_path, "r", encoding="utf-8") as f:
+        s1 = json.load(f)
+    with open(s2_path, "r", encoding="utf-8") as f:
+        s2 = json.load(f)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.3), dpi=180)
+    e1 = [x["epoch"] for x in s1]
+    e2 = [len(s1) + x["epoch"] for x in s2]
+
+    axes[0].plot(e1, [x["kd_y"] for x in s1], "o-", color="#1f77b4", lw=2)
+    axes[0].set_title("Stage 1: Latent KD MSE (y_student vs y_teacher)")
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("MSE Loss")
+    axes[0].grid(True, ls="--", alpha=0.45)
+
+    axes[1].plot(e2, [x["loss"] for x in s2], "s-", color="#d62728", lw=2)
+    axes[1].set_title("Stage 2: End-to-End R-D Loss")
+    axes[1].set_xlabel("Total Epoch (Stage 2)")
+    axes[1].set_ylabel("R + lambda * D")
+    axes[1].grid(True, ls="--", alpha=0.45)
+
+    axes[2].plot(e1, [x["psnr"] for x in s1], "o-", color="#1f77b4", lw=2, label="Stage 1 (KD)")
+    axes[2].plot(e2, [x["psnr"] for x in s2], "s-", color="#2ca02c", lw=2, label="Stage 2 (R-D)")
+    axes[2].axvline(len(s1) + 0.5, color="gray", ls=":", lw=1.2)
+    axes[2].set_title("Training PSNR Progression (Vimeo-90K, QP 0-63)")
+    axes[2].set_xlabel("Total Epoch")
+    axes[2].set_ylabel("Avg PSNR (dB)")
+    axes[2].legend()
+    axes[2].grid(True, ls="--", alpha=0.45)
+
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+    return out_path
+
+
 def save_rd_curve(
     orig_results: List[Dict[str, float]],
     asym_results: List[Dict[str, float]],
@@ -862,6 +905,11 @@ def main() -> None:
 
     rd_curve_path = os.path.join(args.thesis_dir, "rd_curve_kimono.png")
     save_rd_curve(orig_results, asym_results, rd_curve_path)
+
+    train_curve_path = save_training_curves(
+        os.path.dirname(args.student_ckpt),
+        os.path.join(args.thesis_dir, "training_curves.png"),
+    )
 
     vis_grid_path = None
     if orig_vis_rgb is not None and asym_vis_rgb is not None and asym_raw_vis_rgb is not None:
