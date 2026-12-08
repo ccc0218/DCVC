@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Master experiment registry generator for Asymmetric_DCVC-RT versions.
+
+Reads all archived `experiments/Asymmetric_DCVC-RT_v.*/` JSON reports and
+writes a clean, styled Excel workbook:
+    `experiments/Asymmetric_DCVC-RT_Registry.xlsx`
+
+Usage:
+    python experiments/update_registry.py
+"""
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+EXP_DIR = ROOT_DIR / "experiments"
+OUT_XLSX = EXP_DIR / "Asymmetric_DCVC-RT_Registry.xlsx"
+
+
+# Static metadata for each version (metrics are auto-loaded from JSON if present)
+VERSION_CATALOG: List[Dict[str, Any]] = [
+    {
+        "version": "Official_DCVC-RT (Baseline)",
+        "date": "2025-CVPR (Pretrained)",
+        "status": "Baseline",
+        "base_model": "Microsoft DCVC-RT (cvpr2025_video.pth.tar)",
+        "edge_arch": "Original FeatureExtractor(256) + ContextualEncoder(256->128), std 3x3 Conv",
+        "cloud_arch": "Original Decoder(256) + ReconGeneration(320) + 2x SpatialPrior Entropy",
+        "freeze_policy": "Official Pretrained (No Finetuning)",
+        "loss_and_train": "Official MSRA multi-stage training",
+        "dataset_epochs": "Official Pretrained",
+        "train_hours": "-",
+        "ckpt_path": "checkpoints/cvpr2025_video.pth.tar",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.1/",
+        "git_ref": "upstream/main",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.1" / "Asymmetric_DCVC-RT_v.1_benchmark_results.json",
+        "json_key": "official_dcvc_rt",
+        "is_baseline": True,
+        "notes": "1080p@30fps 需 10.91 TFLOPS (~35-45 TOPS 實務)，超出 Xavier NX 21 TOPS 上限",
+    },
+    {
+        "version": "Asymmetric_DCVC-RT_v.1",
+        "date": "2026-12-08",
+        "status": "Completed",
+        "base_model": "DCVC-RT (cvpr2025_video.pth.tar)",
+        "edge_arch": "0.5x 通道剪枝 (256->128, 128->64) + 3x3 全改 DepthwiseSeparableConv2d + 1x1 out_proj (64->128)",
+        "cloud_arch": "100% 凍結官方 CloudDecoder & 熵模型 + 1080p 像素域 RefinementNet (4x NAFBlock, 32ch, 0.035M)",
+        "freeze_policy": "CloudDecoder + EntropyModel 100% Frozen (304 tensors); 僅訓 EdgeEncoder + RefinementNet",
+        "loss_and_train": "Stage1: Latent KD MSE+0.1*MSE_x; Stage2: R+λD (等權重 YCbCr 1:1:1 MSE, seq_len=3, BF16+FP32熵)",
+        "dataset_epochs": "Vimeo-90K (64,612 clips, 256x256, seq=3) | S1:10 Ep + S2:20 Ep",
+        "train_hours": 9.32,
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.1/Asymmetric_DCVC-RT_v.1_stage2_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.1/",
+        "git_ref": "tag: Asymmetric_DCVC-RT_v.1",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.1" / "Asymmetric_DCVC-RT_v.1_benchmark_results.json",
+        "stage1_log": EXP_DIR / "Asymmetric_DCVC-RT_v.1" / "Asymmetric_DCVC-RT_v.1_train_log_stage1.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.1" / "Asymmetric_DCVC-RT_v.1_train_log_stage2.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "Edge MACs -74.71% 符合 Xavier 21 TOPS; 跨精度 max|Δy_hat|=0.0; 瓶頸為高QP飽和(64ch)與像素域Refinement拖慢解碼(12.26 FPS)",
+    },
+    {
+        "version": "Asymmetric_DCVC-RT_v.2",
+        "date": "2026-12-08",
+        "status": "In Progress",
+        "base_model": "DCVC-RT (cvpr2025_video.pth.tar)",
+        "edge_arch": "EdgeFE(128ch DSC) + EdgeEnc 放寬瓶頸 64->96ch (out_proj 96->128)，治癒 QP48/63 飽和",
+        "cloud_arch": "移除慢速 1080p 像素域 Refinement; 改為 1/8 特徵域 QP-Aware FeatureRefinementNet (FiLM + 4x NAFBlock @256ch)",
+        "freeze_policy": "S1: 僅訓 EdgeEncoder; S2: 解凍 decoder + recon_generation_net + y_prior_fusion + y_spatial_prior (差異化 LR 2e-5, 維持 FP32 熵邊界)",
+        "loss_and_train": "S1: Latent KD (seq=3); S2: YUV 6:1:1 加權 MSE + 指數時域 P-frame 權重 τ=1.2 (MobileNVC) + 完整 seq_len=7 (Vimeo-90K)",
+        "dataset_epochs": "Vimeo-90K (64,612 clips, 256x256) | S1:5 Ep (seq=3) + S2:15 Ep (seq=7)",
+        "train_hours": "Running",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.2/Asymmetric_DCVC-RT_v.2_stage2_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.2/",
+        "git_ref": "branch: asymmetric-dcvc (v.2)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.2" / "Asymmetric_DCVC-RT_v.2_benchmark_results.json",
+        "stage1_log": EXP_DIR / "Asymmetric_DCVC-RT_v.2" / "Asymmetric_DCVC-RT_v.2_train_log_stage1.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.2" / "Asymmetric_DCVC-RT_v.2_train_log_stage2.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "依 MobileNVC + Distributed-DVC + DNVC-FC 設計; 預期 BD-Rate 降至 +15~28% 且 Dec FPS 恢復至 35+ FPS，Edge 維持 <=55 GMACs (21 TOPS 內)",
+    },
+]
+
+ROADMAP_ROWS = [
+    (
+        "Asymmetric_DCVC-RT_v.1",
+        "Completed",
+        "DCVC-RT Baseline",
+        "0.5x 剪枝(64ch) + DSC + 凍結雲端 + 像素域 RefinementNet (S1:10Ep, S2:20Ep, seq=3)",
+        "45.97 GMACs (-74.71%)",
+        "BD-Rate +61.31% / BD-PSNR -1.47 dB / Dec 12.26 FPS",
+    ),
+    (
+        "Asymmetric_DCVC-RT_v.2",
+        "In Progress",
+        "MobileNVC + Distributed-DVC + DNVC-FC",
+        "Edge 瓶頸 64->96ch + 1/8 特徵域 QP-Aware Refinement + 解凍雲端解碼與熵先驗 + YUV 6:1:1 + τ=1.2 + seq_len=7",
+        "~47-55 GMACs (~-70%, 21 TOPS 內)",
+        "目標 BD-Rate +15~28% / Dec 35+ FPS / max|Δy_hat|=0.0",
+    ),
+    (
+        "Asymmetric_DCVC-RT_v.3",
+        "Planned",
+        "DCVC-UF + Effortless Cross-Platform (WCA-4)",
+        "長序列微調 seq_len=16~32 (vimeo_32 / BVI-DVC) + 雲端 1/8 特徵域 WCA-4 多幀跨注意力 + UVG/HEVC-B 全面評測",
+        "不變 (0 Edge 額外算力)",
+        "目標 BD-Rate +5~15% / 多序列泛化驗證",
+    ),
+    (
+        "Asymmetric_DCVC-RT_v.4",
+        "Planned",
+        "MobileNVC Sec. 3.4 (LSQ QAT 混合量化)",
+        "EdgeEncoder LSQ QAT (主幹 INT8 + Latent INT16/FP16) -> ONNX/TensorRT 部署至 Jetson Xavier NX 實機跨平台驗證",
+        "INT8 <= 21 TOPS 實機驗證",
+        "目標 Xavier NX 1080p >= 24-30 FPS + 跨硬體零崩潰",
+    ),
+    (
+        "Asymmetric_DCVC-RT_v.5",
+        "Optional",
+        "DCVC-UF Sec. 3.4 (SEM 單步熵模型)",
+        "單步 Scale 簡化熵模型，將 rANS 互動減半突破邊端 ARM CPU 熵編碼瓶頸",
+        "降低 Edge CPU rANS 負擔",
+        "解碼/編碼端到端吞吐量提升 2-3x",
+    ),
+]
+
+
+def load_json(path: Optional[Path]) -> Optional[Any]:
+    if path and path.is_file():
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+def style_sheet(ws, header_fill_hex: str = "1F4E78") -> None:
+    thin = Side(border_style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill(start_color=header_fill_hex, end_color=header_fill_hex, fill_type="solid")
+    alt_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10, color="111111")
+
+    ws.freeze_panes = "B2"
+    for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=ws.max_column), start=1):
+        for cell in row:
+            cell.border = border
+            if r_idx == 1:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            else:
+                cell.font = body_font
+                if r_idx % 2 == 1:
+                    cell.fill = alt_fill
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+        ws.row_dimensions[r_idx].height = 28 if r_idx == 1 else 36
+
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 12
+        for cell in ws[col_letter]:
+            val = str(cell.value or "")
+            longest_line = max((len(line) for line in val.splitlines()), default=0)
+            max_len = max(max_len, min(longest_line + 4, 42))
+        ws.column_dimensions[col_letter].width = max_len
+
+
+def build_workbook() -> None:
+    wb = openpyxl.Workbook()
+
+    # ------------------------------------------------------------------
+    # Sheet 1: Version_Overview
+    # ------------------------------------------------------------------
+    ws1 = wb.active
+    ws1.title = "Version_Overview"
+    headers1 = [
+        "版本編號 (Version)",
+        "日期",
+        "狀態",
+        "Edge 編碼端架構改變",
+        "Cloud 解碼端架構改變",
+        "凍結 / 微調策略",
+        "Loss 與訓練方法",
+        "訓練資料集與 Epochs",
+        "訓練耗時 (hr)",
+        "Edge 參數量 (M)",
+        "Edge 1080p GMACs",
+        "Edge 減算率 (%)",
+        "Edge 1080p@30fps (TFLOPS)",
+        "Xavier NX 21 TOPS 相容",
+        "Cloud 參數量 (M)",
+        "Cloud 1080p GMACs",
+        "Cloud/Edge 算力比",
+        "Kimono BD-Rate (%)",
+        "Kimono BD-PSNR (dB)",
+        "Avg Enc FPS (5090)",
+        "Avg Dec FPS (5090)",
+        "跨精度 max|Δy_hat|",
+        "Checkpoint 路徑",
+        "版本圖表資料夾",
+        "Git 標籤/分支",
+        "備註與關鍵診斷",
+    ]
+    ws1.append(headers1)
+
+    for entry in VERSION_CATALOG:
+        bench = load_json(entry.get("benchmark_json"))
+        status = entry["status"]
+        edge_params = edge_gmacs = edge_red = edge_tflops = xavier_ok = "-"
+        cloud_params = cloud_gmacs = ratio = "-"
+        bd_rate = bd_psnr = avg_enc = avg_dec = max_diff = "-"
+        train_hr = entry["train_hours"]
+
+        # Auto-compute train hours from logs if present
+        s1_log = load_json(entry.get("stage1_log"))
+        s2_log = load_json(entry.get("stage2_log"))
+        if s1_log or s2_log:
+            sec = sum(x.get("elapsed_sec", 0.0) for x in (s1_log or [])) + sum(
+                x.get("elapsed_sec", 0.0) for x in (s2_log or [])
+            )
+            if sec > 0:
+                train_hr = round(sec / 3600.0, 2)
+
+        if bench:
+            if not entry["is_baseline"]:
+                status = "Completed"
+            comp = bench["complexity"]
+            if entry["is_baseline"]:
+                edge_params = round(comp["orig_encoder_full"]["params_m"], 3)
+                edge_gmacs = round(comp["orig_encoder_full"]["gmacs"], 2)
+                edge_red = 0.0
+                edge_tflops = round(comp["orig_encoder_full"]["gflops"] * 30.0 / 1000.0, 2)
+                xavier_ok = "否 (需 ~35-45 TOPS)"
+                cloud_params = 18.611
+                cloud_gmacs = 362.45
+                ratio = round(cloud_gmacs / edge_gmacs, 2)
+                bd_rate = 0.0
+                bd_psnr = 0.0
+                max_diff = "N/A (FP32)"
+            else:
+                edge_params = round(comp["edge_encoder_full"]["params_m"], 3)
+                edge_gmacs = round(comp["edge_encoder_full"]["gmacs"], 2)
+                edge_red = round(comp["edge_macs_reduction_full_pct"], 2)
+                edge_tflops = round(comp["edge_encoder_full"]["gflops"] * 30.0 / 1000.0, 2)
+                xavier_ok = "是 (符合 21 TOPS)" if edge_gmacs <= 65.0 else "警戒 (>65 GMACs)"
+                cloud_params = round(comp["cloud_decoder_total"]["params_m"], 3)
+                cloud_gmacs = round(comp["cloud_decoder_total"]["gmacs"], 2)
+                ratio = round(comp["asymmetric_compute_ratio"], 2)
+                bd_rate = round(bench["bd_rate_pct"], 2) if bench.get("bd_rate_pct") is not None else "-"
+                bd_psnr = round(bench["bd_psnr_db"], 2) if bench.get("bd_psnr_db") is not None else "-"
+
+            rows = bench.get(entry["json_key"], [])
+            if rows:
+                avg_enc = round(sum(r["encoder_fps"] for r in rows) / len(rows), 2)
+                avg_dec = round(sum(r["decoder_fps"] for r in rows) / len(rows), 2)
+                if not entry["is_baseline"]:
+                    max_diff = max(r.get("max_y_hat_abs_diff", 0.0) for r in rows)
+
+        ws1.append(
+            [
+                entry["version"],
+                entry["date"],
+                status,
+                entry["edge_arch"],
+                entry["cloud_arch"],
+                entry["freeze_policy"],
+                entry["loss_and_train"],
+                entry["dataset_epochs"],
+                train_hr,
+                edge_params,
+                edge_gmacs,
+                edge_red,
+                edge_tflops,
+                xavier_ok,
+                cloud_params,
+                cloud_gmacs,
+                ratio,
+                bd_rate,
+                bd_psnr,
+                avg_enc,
+                avg_dec,
+                max_diff,
+                entry["ckpt_path"],
+                entry["artifact_dir"],
+                entry["git_ref"],
+                entry["notes"],
+            ]
+        )
+    style_sheet(ws1, header_fill_hex="1F4E78")
+
+    # ------------------------------------------------------------------
+    # Sheet 2: Kimono_1080p_QP_Detail
+    # ------------------------------------------------------------------
+    ws2 = wb.create_sheet("Kimono_1080p_QP_Detail")
+    headers2 = [
+        "版本編號 (Version)",
+        "測試序列",
+        "QP",
+        "精度設定",
+        "Total Bytes",
+        "Bitrate (bpp)",
+        "YUV420 PSNR (dB)",
+        "Raw PSNR (dB)",
+        "Refine Gain (dB)",
+        "ΔPSNR vs Official (dB)",
+        "PSNR-Y (dB)",
+        "PSNR-U (dB)",
+        "PSNR-V (dB)",
+        "Enc FPS (5090)",
+        "Dec FPS (5090)",
+        "Enc Latency (ms)",
+        "Dec Latency (ms)",
+        "max|Δy_hat|",
+    ]
+    ws2.append(headers2)
+
+    # Cache official baseline PSNR per QP for delta calculation
+    v1_bench = load_json(VERSION_CATALOG[0]["benchmark_json"])
+    official_psnr_by_qp: Dict[int, float] = {}
+    if v1_bench:
+        for r in v1_bench.get("official_dcvc_rt", []):
+            official_psnr_by_qp[r["qp"]] = r["psnr_db"]
+
+    for entry in VERSION_CATALOG:
+        bench = load_json(entry.get("benchmark_json"))
+        if not bench:
+            continue
+        rows = bench.get(entry["json_key"], [])
+        for r in rows:
+            qp = r["qp"]
+            off_psnr = official_psnr_by_qp.get(qp)
+            delta_psnr = round(r["psnr_db"] - off_psnr, 2) if (off_psnr is not None and not entry["is_baseline"]) else 0.0
+            prec = "FP32 Full" if entry["is_baseline"] else "FP16 Edge -> FP32 Cloud"
+            ws2.append(
+                [
+                    entry["version"],
+                    "Kimono 1920x1080 (32f)",
+                    qp,
+                    prec,
+                    r["total_bytes"],
+                    round(r["bpp"], 5),
+                    round(r["psnr_db"], 2),
+                    round(r["psnr_raw_db"], 2) if "psnr_raw_db" in r else round(r["psnr_db"], 2),
+                    round(r.get("psnr_refine_gain_db", 0.0), 3),
+                    delta_psnr,
+                    round(r["psnr_y_db"], 2),
+                    round(r["psnr_u_db"], 2),
+                    round(r["psnr_v_db"], 2),
+                    round(r["encoder_fps"], 2),
+                    round(r["decoder_fps"], 2),
+                    round(r["avg_enc_ms"], 2),
+                    round(r["avg_dec_ms"], 2),
+                    r.get("max_y_hat_abs_diff", "N/A"),
+                ]
+            )
+    style_sheet(ws2, header_fill_hex="2E75B6")
+
+    # ------------------------------------------------------------------
+    # Sheet 3: Training_History
+    # ------------------------------------------------------------------
+    ws3 = wb.create_sheet("Training_History")
+    headers3 = [
+        "版本編號 (Version)",
+        "Stage",
+        "Epochs",
+        "起始 Loss",
+        "最佳 Loss (Best Ep)",
+        "最終 Loss",
+        "起始 Train PSNR (dB)",
+        "最終 Train PSNR (dB)",
+        "最終 Train bpp",
+        "階段耗時 (hr)",
+    ]
+    ws3.append(headers3)
+
+    for entry in VERSION_CATALOG:
+        if entry["is_baseline"]:
+            continue
+        for stg_idx, key in ((1, "stage1_log"), (2, "stage2_log")):
+            logs = load_json(entry.get(key))
+            if not logs:
+                continue
+            best_row = min(logs, key=lambda x: x["loss"])
+            tot_hr = sum(x.get("elapsed_sec", 0.0) for x in logs) / 3600.0
+            ws3.append(
+                [
+                    entry["version"],
+                    f"Stage {stg_idx}",
+                    len(logs),
+                    round(logs[0]["loss"], 5),
+                    f"{best_row['loss']:.5f} (Ep {best_row['epoch']})",
+                    round(logs[-1]["loss"], 5),
+                    round(logs[0]["psnr"], 2),
+                    round(logs[-1]["psnr"], 2),
+                    round(logs[-1]["bpp"], 4),
+                    round(tot_hr, 2),
+                ]
+            )
+    style_sheet(ws3, header_fill_hex="385723")
+
+    # ------------------------------------------------------------------
+    # Sheet 4: Upgrade_Roadmap
+    # ------------------------------------------------------------------
+    ws4 = wb.create_sheet("Upgrade_Roadmap")
+    ws4.append(["版本編號", "狀態", "參考論文依據", "核心改良項目", "Edge 算力預算 (<=21 TOPS)", "目標 / 實測結果"])
+    for r in ROADMAP_ROWS:
+        ws4.append(list(r))
+    style_sheet(ws4, header_fill_hex="7F6000")
+
+    OUT_XLSX.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(OUT_XLSX)
+    print(f"[Registry] Saved master Excel workbook: {OUT_XLSX}")
+
+
+if __name__ == "__main__":
+    build_workbook()

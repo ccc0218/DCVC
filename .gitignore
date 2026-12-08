@@ -24,6 +24,9 @@ src/layers/extensions/inference/build_err.log
 tmp_test/
 third_party/cutlass/
 
-# Keep thesis outputs (figures, markdown reports, benchmark json) tracked
+# Keep thesis and versioned experiment outputs (figures, reports, benchmark json, excel) tracked
 !DCVC-family/DCVC-RT/thesis/**/*.png
 !DCVC-family/DCVC-RT/thesis/**/*.json
+!DCVC-family/DCVC-RT/experiments/**/*.png
+!DCVC-family/DCVC-RT/experiments/**/*.json
+DCVC-family/DCVC-RT/checkpoints/Asymmetric_DCVC-RT_*/

@@ -1,0 +1,113 @@
+================================================================================
+Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap)
+================================================================================
+專案名稱：NTUST-RTX5090-AsymmetricDCVC (基於 Microsoft DCVC-RT 改良)
+硬體目標：
+  - 邊端編碼器 (Edge)：NVIDIA Jetson Xavier NX (eNVP-JNX-IV-V00008, 8GB, 21 TOPS INT8)
+    -> 1080p@30fps 目標算力上限：<= 65 GMACs/frame (~3.9 TFLOPS 理論, ~12-15 TOPS 實務)
+  - 雲端解碼器 (Cloud)：mmlab Server RTX 5090 (32GB, sm_120, dev1)
+參考文獻來源：C:\Users\Jim\.gemini\config\skills\thesis-assistant\references\
+  [1] DCVC-RT (CVPR 2025, MSRA) — Baseline 架構與官方權重
+  [2] MobileNVC (WACV 2024, Qualcomm AI Research, arXiv:2310.01258)
+  [3] DCVC-UF (MSRA, arXiv:2606.04410)
+  [4] Distributed-DVC (ICME 2023, HKUST, arXiv:2303.11599)
+  [5] DNVC-FC (ICMR 2025, Ding & Wei)
+  [6] Effortless Cross-Platform Video Codec (Tencent AI Lab, arXiv:2310.10292)
+
+================================================================================
+[已完工] Asymmetric_DCVC-RT_v.1 (Baseline 非對稱雛型驗證版)
+================================================================================
+■ 改良內容：
+  1. EdgeEncoder：通道減半 (0.5x: 256->128, 128->64)，3x3 Conv 全改 DepthwiseSeparableConv2d，
+     末端 1x1 out_proj (64->128) 對齊官方潛在變數 y 維度。
+  2. CloudDecoder：100% 凍結官方 DCVC-RT 解碼器與熵模型 (18.611 M)，後方加像素域
+     RefinementNet (4x NAFBlock, 32ch, 0.035 M)。
+  3. 訓練方式：Vimeo-90K (256x256, seq_len=3)，Stage 1 Latent KD (10 Ep) +
+     Stage 2 End-to-End R-D (20 Ep, 等權重 YCbCr MSE)。
+  4. 跨精度驗證：FP16 EdgeEncoder -> FP32 熵模型/解碼器。
+■ 實測結果 (Kimono 1080p, 32 幀)：
+  - Edge：1.483 M Params / 45.97 GMACs (-74.71% vs 原版 181.77 GMACs) / 2.76 TFLOPS@30fps -> 符合 21 TOPS
+  - Cloud：18.646 M Params / 422.21 GMACs (Cloud/Edge = 9.18x)
+  - 壓縮效能：BD-Rate = +61.31%, BD-PSNR = -1.47 dB
+  - 速度 (RTX 5090)：Enc 45.98 FPS, Dec 12.26 FPS, max|Δy_hat| = 0.0
+■ 診斷出之三大瓶頸：
+  (A) 高碼率飽和：Edge 末端通道壓至 64 導致 QP48 (-1.44 dB) / QP63 (-2.37 dB) 畫質驟降。
+  (B) 像素域 RefinementNet 效率低：在 1080p 全圖跑 FP32 拖慢解碼至 12.26 FPS，僅換得 +0.01~0.08 dB。
+  (C) 100% 凍結雲端解碼與熵先驗 + 短序列 (seq_len=3) + 1:1:1 MSE：導致 QP16 碼率膨脹 (+41.7%) 與長序列誤差累積。
+
+================================================================================
+[執行中] Asymmetric_DCVC-RT_v.2 (架構去瓶頸 + 雲端聯合微調 + 時域 6:1:1 R-D 升級)
+================================================================================
+■ 對應參考論文：
+  - MobileNVC [2] Sec. 3.3 Eq. 4 & Tab. 3 (YUV 6:1:1 Loss + GOP 4->7 指數時域權重 τ=1.2 => -14.0% BD-Rate)
+  - Distributed-DVC [4] Fig. 6 & Tab. IV (聯合微調解碼端 + 特徵域融合優於像素域 +0.94 dB / -48.86% 碼率)
+  - DNVC-FC [5] (解碼端特徵增強與特徵條件適配)
+■ 核心改良項目：
+  1. [Edge 微調，仍遠低於 21 TOPS]
+     - 放寬 EdgeContextualEncoder 末端瓶頸通道 64 -> 96 (out_proj 96->128)，解決 QP48/63 資訊飽和。
+     - 邊端算力預估 ~47-55 GMACs (~2.8-3.3 TFLOPS@30fps)，仍比原版省 ~70% 且穩落於 Xavier NX 21 TOPS 內。
+  2. [Cloud 速度與畫質雙升級，0 Edge 額外算力]
+     - 移除慢速 1080p 像素域 RefinementNet (解碼從 12.26 FPS 救回 35+ FPS)。
+     - 改於 1/8 解析度特徵域 (Decoder 輸出 -> ReconGeneration 之前, 256 ch @ H/8 x W/8) 加入
+       「QP-Aware FeatureRefinementNet」(QP FiLM/SFT 調變 + 4x NAFBlock + 殘差跳接)。
+     - Stage 2 解除雲端 `decoder`, `recon_generation_net`, `y_prior_fusion`, `y_spatial_prior`,
+       `q_decoder`, `q_recon` 凍結（採差異化低學習率 lr=2e-5，維持熵模型 FP32 確保 max|Δy_hat|=0.0），
+       消除凍結熵先驗造成之 QP16 碼率膨脹，將表徵負擔轉嫁給 RTX 5090。
+  3. [訓練協議升級，0 Edge 額外算力]
+     - Stage 1 (5 Ep, seq_len=3)：快速 Latent KD 對齊 Teacher 特徵空間。
+     - Stage 2 (15 Ep, seq_len=7 完整 Vimeo-90K septuplet)：
+       * 改用 YUV 6:1:1 加權失真 Loss：D = (6/8)*MSE_Y + (1/8)*MSE_U + (1/8)*MSE_V
+       * 啟用指數時域 P-frame 加權 (τ=1.2, 抑制多幀累積誤差)
+       * 保留混合量化 (Rate 用 U(-0.5,0.5) 雜訊，Distortion 用 STE 四捨五入)
+■ 預期目標：
+  - Edge MACs <= 55 GMACs (符合 21 TOPS)
+  - Cloud Dec FPS：12.26 -> 35+ FPS
+  - Kimono 1080p BD-Rate：由 +61.31% 大幅壓降至 +15% ~ +28% 以內，BD-PSNR 改善 >= +0.8 dB
+  - 跨精度驗證：維持 FP16 Edge -> FP32 Entropy/Cloud max|Δy_hat| = 0.0
+
+================================================================================
+[規劃中] Asymmetric_DCVC-RT_v.3 (長序列微調 + 雲端視窗跨注意力多幀強化)
+================================================================================
+■ 對應參考論文：
+  - DCVC-UF [3] Tab. 2 (長序列訓練 7->32/128 幀 => 額外 -8.2% BD-Rate，0 額外算力)
+  - Effortless Cross-Platform Video Codec [6] Tab. 3 (WCA-4 視窗跨注意力 => -49.0% BD-Rate)
+  - DNVC-FC [5] (CIFE 通道隱式特徵增強 / 解碼端高精度 Side Information)
+■ 核心改良項目 (Edge 0 額外算力)：
+  1. 利用伺服器既有長序列資料集 (`/workspace/G/vimeo_32` 與 `/workspace/G/BVI-DVC`)，
+     將 Stage 3 長序列微調擴展至 `seq_len=16~32` 幀，強化跨 GOP 長時域穩定性。
+  2. 在雲端 1/8 解析度特徵域 (`FeatureRefinementNet` 前/內) 引入輕量 Window Cross-Attention
+     (WCA-4) 聚合前一幀與當前解碼特徵，進一步把算力轉移至 RTX 5090 換取高頻細節還原。
+  3. 擴大標準測試基準：加入 UVG (7 sequences, 1080p) 與 HEVC Class B (5 sequences, 1080p)
+     多序列平均 BD-Rate / BD-PSNR 驗證。
+■ 預期目標：
+  - Edge MACs 維持不變 (<= 55 GMACs, 21 TOPS 內)
+  - 多序列平均 BD-Rate 進一步收斂至 +5% ~ +15%，高動態場景時域閃爍顯著下降。
+
+================================================================================
+[規劃中] Asymmetric_DCVC-RT_v.4 (Jetson Xavier NX 21 TOPS INT8 量化感知與實機部署)
+================================================================================
+■ 對應參考論文：
+  - MobileNVC [2] Sec. 3.4 Tab. 4 (LSQ QAT + 主幹 INT8 / Latent INT16 或亞整數步長 1/5，
+    將直接 INT8 量化崩潰 +243.3% 壓回 +25.6% 以內)
+  - Effortless Cross-Platform Video Codec [6] (跨平台浮點/整數一致性分析對照)
+■ 核心改良項目：
+  1. 對 `EdgeEncoder` 進行 QAT (Quantization-Aware Training, LSQ)，主幹卷積 INT8 量化，
+     末端 `out_proj` 輸出與潛在變數 `y` 採 INT16 / FP16 保護避免熵編碼失真崩盤。
+  2. 匯出 `EdgeEncoder` ONNX -> 於 NVIDIA Jetson Xavier NX (eNVP-JNX-IV-V00008, JetPack TensorRT)
+     實測 INT8 / FP16 引擎推論 FPS、功耗 (W)、記憶體佔用 (8GB 內)。
+  3. 實測 Edge (Xavier NX ARM/Tegra TensorRT) 編碼輸出 `.bin` -> 網路/檔案傳送 ->
+     Cloud (RTX 5090 x86 CUDA PyTorch) 解碼還原，驗證真實跨硬體平台零崩潰 (`max|Δy_hat|=0.0`)。
+■ 預期目標：
+  - Jetson Xavier NX 實機達成 1080p 即時或準即時編碼 (目標 >= 24-30 FPS @ INT8/FP16)
+  - 跨平台 (Xavier NX -> RTX 5090) 位元流 100% 互通無誤。
+
+================================================================================
+[選配進階] Asymmetric_DCVC-RT_v.5 (簡化單步熵模型 SEM 突破 CPU rANS 瓶頸)
+================================================================================
+■ 對應參考論文：
+  - DCVC-UF [3] Sec. 3.4 Fig. 4c (Streamlined Entropy Model: 單步 scale σ 預測合併 rANS 呼叫，
+    解碼加速 3x)
+■ 核心改良項目：
+  - 若 v.4 實機部署時發現邊端 ARM CPU 跑 2-step rANS 成為系統瓶頸，改以單步 scale 熵模型
+    重訓/微調熵編碼層，將 rANS 呼叫次數減半以拉升整體端到端吞吐量。
+================================================================================
