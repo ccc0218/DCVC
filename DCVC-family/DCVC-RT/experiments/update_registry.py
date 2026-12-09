@@ -146,10 +146,10 @@ ROADMAP_ROWS = [
     (
         "Asymmetric_DCVC-RT_v.4",
         "Planned (實機跨平台)",
-        "DCVC-RT Sec.3/4.5 + MobileNVC Sec.3.4 (LSQ QAT) + DCVC-UF SEM",
-        "操作複雜度優化 + 單步熵模型 SEM + Edge INT8 LSQ QAT / 熵邊界 INT16 確定性算術 -> Jetson Xavier NX (21 TOPS) 到 RTX 5090 真實異質端雲系統",
-        "Xavier NX 21 TOPS INT8 實機驗證",
-        "目標 Xavier NX 1080p >= 24-30 FPS + 跨平台 max|Δy_hat|=0.0 + 功耗/延遲實測",
+        "MLVC (顯式Scale+LTR) + DCVC-RT Sec.3/4.5 + MobileNVC LSQ QAT + DCVC-UF SEM",
+        "跨平台方案整合(主方案A: MLVC顯式Scale索引傳輸+LTR刷新保留FP16/INT8高速; 主方案B: LSQ INT8 QAT+INT16確定性熵邊界) + SEM單步熵模型 -> Jetson Xavier NX (21 TOPS) 到 RTX 5090 異質實機驗證",
+        "Xavier NX 21 TOPS INT8/FP16 實機驗證",
+        "目標 Xavier NX 1080p >= 24-30 FPS + 跨平台 max|Δy_hat|=0.0 + 功耗/延遲消融實測",
     ),
     (
         "Asymmetric_DCVC-RT_v.5",

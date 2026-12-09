@@ -20,7 +20,9 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
   [3] DCVC-UF (MSRA, arXiv:2606.04410) — 長序列訓練、單步 Scale 簡化熵模型 (SEM)
   [4] Distributed-DVC (ICME 2023, HKUST) — 分散式編碼解耦、解碼端 SI 與特徵域融合
   [5] DNVC-FC (ICMR 2025, Ding & Wei) — 低延遲分散式特徵增強 (CIFE / FCEM / HSIG)
-  [6] Effortless Cross-Platform Video Codec (Tencent AI Lab) — WCA-4 視窗跨注意力、跨平台誤差分析
+  [6] Effortless Cross-Platform Video Codec (Tencent AI Lab) — WCA-4 視窗跨注意力、Codebook 跨平台對照
+  [7] MLVC (Microsoft Research, Multi-platform Learned Video Codec) — 顯式 Scale (σ) 索引傳輸、LTR 長期參考回復、Gated Memory / ReGLU
+  [8] Calibration Bitstream (Tian et al., ACM MM 2023) — 量化邊界輔助校準位元流跨平台修補
 
 ================================================================================
 [已完工] Asymmetric_DCVC-RT_v.1 (Baseline 非對稱雛型驗證版)
@@ -91,22 +93,31 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
   - 綜合 YUV420 壓縮率逼近 DCVC-RT、正式超越 H.266/VTM 與 DCVC-DC (2642G)。
 
 ================================================================================
-[系統部署章節] Asymmetric_DCVC-RT_v.4 (操作複雜度優化 + LSQ QAT + 異質跨平台實機部署)
+[系統部署章節] Asymmetric_DCVC-RT_v.4 (操作複雜度優化 + 跨平台核心解法 + Jetson Xavier NX 實機部署)
 ================================================================================
 ■ 對應參考論文：
-  - DCVC-RT [1] Sec. 3 (操作複雜度 P_size / P_num) & Sec. 4.5 (INT16 確定性整數化)
+  - MLVC [7] (核心跨平台路線：顯式 Scale (σ) 索引傳輸 + LTR 長期參考回復機制，不犧牲 FP16/INT8 Tensor Core 速度)
+  - DCVC-RT [1] Sec. 3 (操作複雜度 P_size / P_num) & Sec. 4.5 (INT16 確定性整數化 K1=512, K2=8192)
   - MobileNVC [2] Sec. 3.4 Tab. 4 (LSQ QAT 主幹 INT8 + Latent INT16/亞整數步長)
   - DCVC-UF [3] Sec. 3.4 Fig. 4c (單步 Scale 簡化熵模型 SEM)
-■ 核心改良與實機驗證（直擊碩論目標一、二、三）：
-  1. [硬體感知操作複雜度最佳化]
+  - Calibration Bitstream [8] & Effortless Cross-Platform [6] (跨平台替代解法實驗對照組)
+■ 核心改良與跨平台實機驗證（直擊碩論目標一、二、三）：
+  1. [跨平台不一致問題三路線整合與對照（論文核心章節）]
+     - 主方案 A（MLVC 顯式 Scale 索引傳輸 + LTR 刷新）：
+       將熵模型 Scale 參數 (σ) 改為透過 Hyperprior 顯式傳輸索引，讓 ARM (Xavier NX) 與 x86 (RTX 5090)
+       直接共享完全一致之機率分佈表，無須強制全網路 INT16 即可保留 Tensor Core FP16/INT8 高速推論；
+       搭配週期性 LTR (Long-Term Reference) 回復機制抑制長序列浮點誤差累積。
+     - 主方案 B（混合精度 LSQ QAT + INT16 確定性熵邊界）：
+       Edge 主幹採 LSQ INT8 QAT 榨乾 Xavier NX 21 TOPS INT8 算力，進入熵編碼邊界改以 INT16 確定性算術
+       (K1=512, K2=8192) 執行，作為與方案 A 的「速度 vs BD-Rate vs 零誤差」嚴格消融對照。
+     - 對照討論組：與「無保護 FP16 跨平台崩潰」、「輔助校準位元流 [8]」、「Codebook 查表 [6]」
+       進行跨硬體穩定性與壓縮率權衡分析。
+  2. [硬體感知操作複雜度最佳化]
      - 針對 Jetson Xavier NX TensorRT 實測調整 Edge 淺層寬通道 vs DWConv 結構 + 單步熵模型 SEM，
        降低 Kernel Launch 與 ARM CPU rANS 次數。
-  2. [混合精度 QAT + 跨平台確定性邊界]
-     - 邊端主幹採 LSQ INT8 QAT 榨乾 Xavier NX 21 TOPS INT8 算力；
-       進入熵模型邊界採 INT16 確定性算術（K1=512, K2=8192），徹底根除 ARM/x86 跨平台崩潰。
   3. [真實異質端雲系統上機實測]
-     - Edge (NVIDIA Jetson Xavier NX eNVP-JNX-IV-V00008, 8GB, TensorRT) 即時壓縮 -> `.bin` 傳輸 ->
-       Cloud (mmlab RTX 5090, CUDA) 擴容解碼還原；實測 FPS、延遲 (ms)、功耗 (W)、記憶體與 `max|Δy_hat|=0.0`。
+     - Edge (NVIDIA Jetson Xavier NX eNVP-JNX-IV-V00008, 8GB, ARM TensorRT) 即時壓縮 -> `.bin` 傳輸 ->
+       Cloud (mmlab RTX 5090, x86 CUDA) 擴容解碼還原；實測 FPS、延遲 (ms)、功耗 (W)、記憶體與 `max|Δy_hat|=0.0`。
 
 ================================================================================
 [產碩場域加值] Asymmetric_DCVC-RT_v.5 (安控情境自適應早退邊端編碼器 - 選配進階)
