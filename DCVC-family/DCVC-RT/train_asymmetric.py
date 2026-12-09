@@ -152,6 +152,13 @@ def parse_args() -> argparse.Namespace:
         help="Use YUV 6:1:1 weighted MSE distortion (MobileNVC Eq. 4) instead of 1:1:1.",
     )
     parser.add_argument(
+        "--yuv_weights",
+        type=float,
+        nargs=3,
+        default=None,
+        help="Optional explicit Y U V MSE weights (e.g., --yuv_weights 2 1 1). Overrides --yuv611_loss.",
+    )
+    parser.add_argument(
         "--temporal_tau",
         type=float,
         default=1.0,
@@ -424,6 +431,7 @@ def run_train_step(
     use_bf16: bool,
     yuv611_loss: bool = False,
     temporal_tau: float = 1.0,
+    yuv_weights: Optional[Tuple[float, float, float]] = None,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1 or Stage 2.
 
@@ -487,7 +495,14 @@ def run_train_step(
         bpp = s_out["bpp"].float()
 
         diff_sq = (x_hat - x_gt_f32).pow(2)
-        if yuv611_loss:
+        if yuv_weights is not None:
+            wy, wu, wv = yuv_weights
+            w_tot = wy + wu + wv
+            mse_y = diff_sq[:, 0].mean(dim=(1, 2))
+            mse_u = diff_sq[:, 1].mean(dim=(1, 2))
+            mse_v = diff_sq[:, 2].mean(dim=(1, 2))
+            mse_per_sample = (wy * mse_y + wu * mse_u + wv * mse_v) / w_tot
+        elif yuv611_loss:
             # YUV 6:1:1 weighted MSE matching YUV420 PSNR evaluation (MobileNVC Eq. 4)
             mse_y = diff_sq[:, 0].mean(dim=(1, 2))
             mse_u = diff_sq[:, 1].mean(dim=(1, 2))
@@ -755,6 +770,7 @@ def main() -> None:
                 use_bf16=not args.no_bf16,
                 yuv611_loss=args.yuv611_loss,
                 temporal_tau=args.temporal_tau,
+                yuv_weights=tuple(args.yuv_weights) if args.yuv_weights is not None else None,
             )
             loss.backward()
 

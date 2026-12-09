@@ -85,7 +85,28 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.2" / "Asymmetric_DCVC-RT_v.2_train_log_stage2.json",
         "json_key": "asymmetric_dcvc_fp16_enc",
         "is_baseline": False,
-        "notes": "Edge 46.04 GMACs (-74.67%) 符合 21 TOPS; Dec FPS 12.26->18.18 (+48.3%); 各QP PSNR +1.66~+2.31 dB (Y通道最高達 42.03 dB 超越原版!); 但因 6:1:1 使 MSE 放大 1.8x 且未等比調降 lambda，導致 bpp 整體右移 2x 且 U/V 降 2.0~2.6 dB (YUV420 BD-Rate +69.62%, BD-PSNR -1.47 dB)",
+        "notes": "Edge 46.04 GMACs (-74.67%) 符合 21 TOPS; Dec FPS 12.26->18.18 (+48.3%); 亮度 Y BD-Rate 大降 +45.55%->+12.69% (-0.38 dB); 但 6:1:1 使 MSE 放大 1.8x 且未等比調降 lambda，導致 bpp 右移 2x 且 U/V 降 2.0~2.6 dB (YUV420 BD-Rate +69.62%)",
+    },
+    {
+        "version": "Asymmetric_DCVC-RT_v.2.1",
+        "date": "2026-12-09",
+        "status": "In Progress",
+        "base_model": "Asymmetric_DCVC-RT_v.2 (stage2_best.pth)",
+        "edge_arch": "沿用 v.2 (EdgeFE 128ch + EdgeEnc 96ch DSC，46.04 GMACs，0 算力增加)",
+        "cloud_arch": "沿用 v.2 (1/8 特徵域 QPFeatureRefinementNet 128ch x4, 15.27 GMACs)",
+        "freeze_policy": "承續 v.2 解凍雲端 decoder + recon + 熵先驗 (差異化低 LR: Edge 3e-5, Cloud 1e-5)",
+        "loss_and_train": "接續 v.2 微調: YUV 均衡權重 2:1:1 (救回 U/V +2.5 dB) + λ 校準 [55, 5000] + τ=1.2 + seq_len=7",
+        "dataset_epochs": "Vimeo-90K (64,612 clips, 256x256, seq=7) | 接續 v.2 微調 5 Ep",
+        "train_hours": "Running",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.2.1/Asymmetric_DCVC-RT_v.2.1_stage2_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.2.1/",
+        "git_ref": "branch: asymmetric-dcvc (v.2.1)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.2.1" / "Asymmetric_DCVC-RT_v.2.1_benchmark_results.json",
+        "stage1_log": EXP_DIR / "Asymmetric_DCVC-RT_v.2.1" / "Asymmetric_DCVC-RT_v.2.1_train_log_stage1.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.2.1" / "Asymmetric_DCVC-RT_v.2.1_train_log_stage2.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "修正 v.2 色度 U/V 失真與 2x 碼率右移，目標將 YUV420 BD-Rate 壓至 +15~25% vs DCVC-RT (逼平 H.266/VTM、大幅輾壓 H.264/H.265) 並拉升 Dec FPS 至 28-35 FPS",
     },
 ]
 
@@ -96,39 +117,47 @@ ROADMAP_ROWS = [
         "DCVC-RT Baseline",
         "0.5x 剪枝(64ch) + DSC + 凍結雲端 + 像素域 RefinementNet (S1:10Ep, S2:20Ep, seq=3)",
         "45.97 GMACs (-74.71%)",
-        "BD-Rate +61.31% / BD-PSNR -1.47 dB / Dec 12.26 FPS",
+        "vs DCVC-RT: YUV +61.31% / Y +45.55% | 已贏 x264 / x265 / HM-16.25",
     ),
     (
         "Asymmetric_DCVC-RT_v.2",
-        "In Progress",
+        "Completed",
         "MobileNVC + Distributed-DVC + DNVC-FC",
-        "Edge 瓶頸 64->96ch + 1/8 特徵域 QP-Aware Refinement + 解凍雲端解碼與熵先驗 + YUV 6:1:1 + τ=1.2 + seq_len=7",
-        "~47-55 GMACs (~-70%, 21 TOPS 內)",
-        "目標 BD-Rate +15~28% / Dec 35+ FPS / max|Δy_hat|=0.0",
+        "Edge 96ch + 1/8 特徵域 QP-Aware Refinement + 解凍雲端 + YUV 6:1:1 + τ=1.2 + seq_len=7",
+        "46.04 GMACs (-74.67%)",
+        "亮度 Y BD-Rate 大降 +45.55%->+12.69% (-0.38 dB); Dec 18.18 FPS; 待修 U/V 與 λ 偏移",
+    ),
+    (
+        "Asymmetric_DCVC-RT_v.2.1",
+        "In Progress",
+        "v.2 診斷精準校準",
+        "承續 v.2 微調 5 Ep: YUV 2:1:1 色度均衡 + λ 校準 [55, 5000] + τ=1.2 + seq_len=7",
+        "46.04 GMACs (0 額外算力)",
+        "目標 YUV420 BD-Rate +15~25% vs DCVC-RT (逼平 VTM) / Dec 28-35 FPS",
     ),
     (
         "Asymmetric_DCVC-RT_v.3",
-        "Planned",
-        "DCVC-UF + Effortless Cross-Platform (WCA-4)",
-        "長序列微調 seq_len=16~32 (vimeo_32 / BVI-DVC) + 雲端 1/8 特徵域 WCA-4 多幀跨注意力 + UVG/HEVC-B 全面評測",
-        "不變 (0 Edge 額外算力)",
-        "目標 BD-Rate +5~15% / 多序列泛化驗證",
+        "Planned (論文核心創新)",
+        "DCVC-RT Tab.5/8 + Distributed-DVC + DNVC-FC + WCA-4 + DCVC-UF",
+        "邊端徹底移除重型 Decoder 閉環 (Light-DPB) + 雲端擴容 CloudDecoder-Large (384ch) + 多幀 WCA-4 + 長序列 seq=16~32 (vimeo_32/BVI-DVC) + HEVC-B/UVG 全測",
+        "完整邊端路徑 <= 55 GMACs (Cloud/Edge 15-20x)",
+        "目標逼近 DCVC-RT、超越 H.266/VTM 與 DCVC-DC (2642G)",
     ),
     (
         "Asymmetric_DCVC-RT_v.4",
-        "Planned",
-        "MobileNVC Sec. 3.4 (LSQ QAT 混合量化)",
-        "EdgeEncoder LSQ QAT (主幹 INT8 + Latent INT16/FP16) -> ONNX/TensorRT 部署至 Jetson Xavier NX 實機跨平台驗證",
-        "INT8 <= 21 TOPS 實機驗證",
-        "目標 Xavier NX 1080p >= 24-30 FPS + 跨硬體零崩潰",
+        "Planned (實機跨平台)",
+        "DCVC-RT Sec.3/4.5 + MobileNVC Sec.3.4 (LSQ QAT) + DCVC-UF SEM",
+        "操作複雜度優化 + 單步熵模型 SEM + Edge INT8 LSQ QAT / 熵邊界 INT16 確定性算術 -> Jetson Xavier NX (21 TOPS) 到 RTX 5090 真實異質端雲系統",
+        "Xavier NX 21 TOPS INT8 實機驗證",
+        "目標 Xavier NX 1080p >= 24-30 FPS + 跨平台 max|Δy_hat|=0.0 + 功耗/延遲實測",
     ),
     (
         "Asymmetric_DCVC-RT_v.5",
-        "Optional",
-        "DCVC-UF Sec. 3.4 (SEM 單步熵模型)",
-        "單步 Scale 簡化熵模型，將 rANS 互動減半突破邊端 ARM CPU 熵編碼瓶頸",
-        "降低 Edge CPU rANS 負擔",
-        "解碼/編碼端到端吞吐量提升 2-3x",
+        "Optional (產碩場域)",
+        "慧友電子安控情境自適應早退",
+        "邊端超輕量幀差閘控 (<0.1 GMACs): 靜止背景走 2-Block 早退路徑、高動態全開 6-Block",
+        "動態平均算力再降 30-45%",
+        "同等畫質下顯著降低邊端安控攝影機能耗與發熱",
     ),
 ]
 
@@ -414,6 +443,34 @@ def build_workbook() -> None:
     for r in ROADMAP_ROWS:
         ws4.append(list(r))
     style_sheet(ws4, header_fill_hex="7F6000")
+
+    # ------------------------------------------------------------------
+    # Sheet 5: H264_H265_Comparison (Auto-populated from traditional_baselines)
+    # ------------------------------------------------------------------
+    trad_json = load_json(EXP_DIR / "traditional_baselines" / "kimono_h264_h265_results.json")
+    if trad_json:
+        ws5 = wb.create_sheet("H264_H265_Comparison")
+        ws5.append([
+            "對照基準 (Traditional Anchor)",
+            "神經編碼模型 (Model)",
+            "YUV420 BD-Rate (%)",
+            "YUV420 BD-PSNR (dB)",
+            "PSNR-Y BD-Rate (%)",
+            "PSNR-Y BD-PSNR (dB)",
+            "測試條件",
+        ])
+        for anc, mdict in trad_json.get("bd_comparison_vs_traditional", {}).items():
+            for mname, vals in mdict.items():
+                ws5.append([
+                    anc,
+                    mname,
+                    round(vals["yuv420_bd_rate_pct"], 2) if vals["yuv420_bd_rate_pct"] is not None else "-",
+                    round(vals["yuv420_bd_psnr_db"], 2) if vals["yuv420_bd_psnr_db"] is not None else "-",
+                    round(vals["psnr_y_bd_rate_pct"], 2) if vals["psnr_y_bd_rate_pct"] is not None else "-",
+                    round(vals["psnr_y_bd_psnr_db"], 2) if vals["psnr_y_bd_psnr_db"] is not None else "-",
+                    trad_json.get("setting", "Low-Delay Single-I"),
+                ])
+        style_sheet(ws5, header_fill_hex="833C0C")
 
     OUT_XLSX.parent.mkdir(parents=True, exist_ok=True)
     wb.save(OUT_XLSX)

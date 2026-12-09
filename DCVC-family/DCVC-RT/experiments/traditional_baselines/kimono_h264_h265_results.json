@@ -1,0 +1,321 @@
+{
+  "sequence": "Kimono_1920x1080_24.yuv",
+  "frames": 32,
+  "setting": "Low-Delay Single-I (keyint=9999, bframes=0, zerolatency)",
+  "traditional_codecs": {
+    "h264_x264_medium": [
+      {
+        "codec": "h264_medium",
+        "crf": 37,
+        "frames": 32,
+        "total_bytes": 284486,
+        "bpp": 0.03429856288580247,
+        "psnr_db": 35.71097288988442,
+        "psnr_y_db": 34.079285063167575,
+        "psnr_u_db": 39.93286483157105,
+        "psnr_v_db": 41.279207908498805,
+        "encoder_fps": 8.867198049951835,
+        "decoder_fps": 150.31934986631134,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_medium_crf37.h264"
+      },
+      {
+        "codec": "h264_medium",
+        "crf": 32,
+        "frames": 32,
+        "total_bytes": 489174,
+        "bpp": 0.058976417824074076,
+        "psnr_db": 37.93039994417292,
+        "psnr_y_db": 36.71486522048508,
+        "psnr_u_db": 40.92629732996388,
+        "psnr_v_db": 42.22771090050894,
+        "encoder_fps": 16.868450107869283,
+        "decoder_fps": 141.37729687241043,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_medium_crf32.h264"
+      },
+      {
+        "codec": "h264_medium",
+        "crf": 27,
+        "frames": 32,
+        "total_bytes": 871859,
+        "bpp": 0.10511417341820987,
+        "psnr_db": 39.936555930976155,
+        "psnr_y_db": 39.028653178022154,
+        "psnr_u_db": 41.993121918619785,
+        "psnr_v_db": 43.32740646105652,
+        "encoder_fps": 12.413380897081764,
+        "decoder_fps": 136.8592766991101,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_medium_crf27.h264"
+      },
+      {
+        "codec": "h264_medium",
+        "crf": 22,
+        "frames": 32,
+        "total_bytes": 1703677,
+        "bpp": 0.20540087287808642,
+        "psnr_db": 41.67599466569034,
+        "psnr_y_db": 40.91731721904311,
+        "psnr_u_db": 43.1994194425793,
+        "psnr_v_db": 44.70463456868475,
+        "encoder_fps": 7.649760444458207,
+        "decoder_fps": 124.12007258456956,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_medium_crf22.h264"
+      }
+    ],
+    "h264_x264_veryslow": [
+      {
+        "codec": "h264_veryslow",
+        "crf": 37,
+        "frames": 32,
+        "total_bytes": 269193,
+        "bpp": 0.03245478877314815,
+        "psnr_db": 35.2453658060006,
+        "psnr_y_db": 33.50628386789047,
+        "psnr_u_db": 39.79343415651826,
+        "psnr_v_db": 41.131789084143705,
+        "encoder_fps": 4.8144577738858985,
+        "decoder_fps": 139.5999639856978,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_veryslow_crf37.h264"
+      },
+      {
+        "codec": "h264_veryslow",
+        "crf": 32,
+        "frames": 32,
+        "total_bytes": 454595,
+        "bpp": 0.05480746045524691,
+        "psnr_db": 37.44805461791877,
+        "psnr_y_db": 36.15345285516428,
+        "psnr_u_db": 40.69852643590049,
+        "psnr_v_db": 41.96519337646397,
+        "encoder_fps": 5.4426915152115996,
+        "decoder_fps": 134.39196192895488,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_veryslow_crf32.h264"
+      },
+      {
+        "codec": "h264_veryslow",
+        "crf": 27,
+        "frames": 32,
+        "total_bytes": 830304,
+        "bpp": 0.10010416666666666,
+        "psnr_db": 39.645801806724776,
+        "psnr_y_db": 38.71385546901194,
+        "psnr_u_db": 41.779488344481265,
+        "psnr_v_db": 43.10379329524527,
+        "encoder_fps": 3.5682380995228424,
+        "decoder_fps": 125.0374296100051,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_veryslow_crf27.h264"
+      },
+      {
+        "codec": "h264_veryslow",
+        "crf": 22,
+        "frames": 32,
+        "total_bytes": 1663161,
+        "bpp": 0.20051613136574073,
+        "psnr_db": 41.53815426465597,
+        "psnr_y_db": 40.78715807998411,
+        "psnr_u_db": 43.05500696000544,
+        "psnr_v_db": 44.5272786773377,
+        "encoder_fps": 5.101565202611423,
+        "decoder_fps": 110.41731375944453,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h264_veryslow_crf22.h264"
+      }
+    ],
+    "h265_x265_medium": [
+      {
+        "codec": "h265_medium",
+        "crf": 37,
+        "frames": 32,
+        "total_bytes": 201076,
+        "bpp": 0.024242380401234567,
+        "psnr_db": 36.30415177866907,
+        "psnr_y_db": 35.21578269016065,
+        "psnr_u_db": 38.59937860845352,
+        "psnr_v_db": 40.53913947993519,
+        "encoder_fps": 32.9393195756731,
+        "decoder_fps": 179.15477806980738,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_medium_crf37.h265"
+      },
+      {
+        "codec": "h265_medium",
+        "crf": 32,
+        "frames": 32,
+        "total_bytes": 389925,
+        "bpp": 0.04701063368055555,
+        "psnr_db": 38.636294239075276,
+        "psnr_y_db": 37.92620407914372,
+        "psnr_u_db": 39.944636550508235,
+        "psnr_v_db": 41.588492887231645,
+        "encoder_fps": 24.571583689262127,
+        "decoder_fps": 156.81083279387553,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_medium_crf32.h265"
+      },
+      {
+        "codec": "h265_medium",
+        "crf": 27,
+        "frames": 32,
+        "total_bytes": 744647,
+        "bpp": 0.08977707851080247,
+        "psnr_db": 40.67325534858334,
+        "psnr_y_db": 40.11507707964976,
+        "psnr_u_db": 41.575690046483324,
+        "psnr_v_db": 43.119890264284834,
+        "encoder_fps": 20.8071807425845,
+        "decoder_fps": 129.54671375828624,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_medium_crf27.h265"
+      },
+      {
+        "codec": "h265_medium",
+        "crf": 22,
+        "frames": 32,
+        "total_bytes": 1534044,
+        "bpp": 0.18494936342592594,
+        "psnr_db": 42.33913492037523,
+        "psnr_y_db": 41.77125008960737,
+        "psnr_u_db": 43.20826813752876,
+        "psnr_v_db": 44.87731068782885,
+        "encoder_fps": 16.58672914713054,
+        "decoder_fps": 102.32467108640245,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_medium_crf22.h265"
+      }
+    ],
+    "h265_x265_veryslow": [
+      {
+        "codec": "h265_veryslow",
+        "crf": 37,
+        "frames": 32,
+        "total_bytes": 215943,
+        "bpp": 0.026034794560185186,
+        "psnr_db": 36.72628790348236,
+        "psnr_y_db": 35.77485886521811,
+        "psnr_u_db": 38.59629716586241,
+        "psnr_v_db": 40.564852870687815,
+        "encoder_fps": 1.8631633285038214,
+        "decoder_fps": 184.4287171139516,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_veryslow_crf37.h265"
+      },
+      {
+        "codec": "h265_veryslow",
+        "crf": 32,
+        "frames": 32,
+        "total_bytes": 421201,
+        "bpp": 0.0507813705632716,
+        "psnr_db": 39.100127170387935,
+        "psnr_y_db": 38.53367171599905,
+        "psnr_u_db": 39.9913130956341,
+        "psnr_v_db": 41.60767397147514,
+        "encoder_fps": 1.389006601287523,
+        "decoder_fps": 165.85751117609252,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_veryslow_crf32.h265"
+      },
+      {
+        "codec": "h265_veryslow",
+        "crf": 27,
+        "frames": 32,
+        "total_bytes": 777840,
+        "bpp": 0.09377893518518518,
+        "psnr_db": 41.06429014118886,
+        "psnr_y_db": 40.62495312066015,
+        "psnr_u_db": 41.63991656643822,
+        "psnr_v_db": 43.124685839111784,
+        "encoder_fps": 1.0791465871161903,
+        "decoder_fps": 131.39445709677028,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_veryslow_crf27.h265"
+      },
+      {
+        "codec": "h265_veryslow",
+        "crf": 22,
+        "frames": 32,
+        "total_bytes": 1561670,
+        "bpp": 0.18828004436728396,
+        "psnr_db": 42.64416925668063,
+        "psnr_y_db": 42.143679831156646,
+        "psnr_u_db": 43.32447590618901,
+        "psnr_v_db": 44.966799160316114,
+        "encoder_fps": 0.8063047347209581,
+        "decoder_fps": 94.64596538152291,
+        "bitstream_path": "/root/DCVC/DCVC-family/DCVC-RT/out_bin/traditional_baselines/h265_veryslow_crf22.h265"
+      }
+    ]
+  },
+  "bd_comparison_vs_traditional": {
+    "h264_x264_medium": {
+      "Official_DCVC-RT": {
+        "yuv420_bd_rate_pct": -72.12759886820793,
+        "yuv420_bd_psnr_db": 3.8925998161121864,
+        "psnr_y_bd_rate_pct": -71.82874509673664,
+        "psnr_y_bd_psnr_db": 4.4307958839613635
+      },
+      "Asymmetric_DCVC-RT_v.1": {
+        "yuv420_bd_rate_pct": -55.84113931426158,
+        "yuv420_bd_psnr_db": 2.1465139334018377,
+        "psnr_y_bd_rate_pct": -59.4542164326229,
+        "psnr_y_bd_psnr_db": 2.888719809350005
+      },
+      "Asymmetric_DCVC-RT_v.2": {
+        "yuv420_bd_rate_pct": -51.06800973790937,
+        "yuv420_bd_psnr_db": 2.159569499707258,
+        "psnr_y_bd_rate_pct": -66.55425801401684,
+        "psnr_y_bd_psnr_db": 3.742287097537038
+      }
+    },
+    "h264_x264_veryslow": {
+      "Official_DCVC-RT": {
+        "yuv420_bd_rate_pct": -73.88618532330088,
+        "yuv420_bd_psnr_db": 4.134349658860643,
+        "psnr_y_bd_rate_pct": -73.55488266846544,
+        "psnr_y_bd_psnr_db": 4.720094858055996
+      },
+      "Asymmetric_DCVC-RT_v.1": {
+        "yuv420_bd_rate_pct": -59.072459439704694,
+        "yuv420_bd_psnr_db": 2.4151137397712987,
+        "psnr_y_bd_rate_pct": -62.231880080896154,
+        "psnr_y_bd_psnr_db": 3.2061693306601575
+      },
+      "Asymmetric_DCVC-RT_v.2": {
+        "yuv420_bd_rate_pct": -53.321880259462986,
+        "yuv420_bd_psnr_db": 2.381214774996851,
+        "psnr_y_bd_rate_pct": -67.84773040187243,
+        "psnr_y_bd_psnr_db": 3.9987011292139827
+      }
+    },
+    "h265_x265_medium": {
+      "Official_DCVC-RT": {
+        "yuv420_bd_rate_pct": -56.38537491184784,
+        "yuv420_bd_psnr_db": 2.4556497995613706,
+        "psnr_y_bd_rate_pct": -51.26282290217497,
+        "psnr_y_bd_psnr_db": 2.386870138623608
+      },
+      "Asymmetric_DCVC-RT_v.1": {
+        "yuv420_bd_rate_pct": -29.318688756630028,
+        "yuv420_bd_psnr_db": 0.8102288317058491,
+        "psnr_y_bd_rate_pct": -27.82061666060134,
+        "psnr_y_bd_psnr_db": 0.9215625393227094
+      },
+      "Asymmetric_DCVC-RT_v.2": {
+        "yuv420_bd_rate_pct": -25.26221043301212,
+        "yuv420_bd_psnr_db": 0.838637142975072,
+        "psnr_y_bd_rate_pct": -44.52232387110966,
+        "psnr_y_bd_psnr_db": 1.8708248415956272
+      }
+    },
+    "h265_x265_veryslow": {
+      "Official_DCVC-RT": {
+        "yuv420_bd_rate_pct": -52.578669198522654,
+        "yuv420_bd_psnr_db": 2.2329667580224593,
+        "psnr_y_bd_rate_pct": -45.71334261067306,
+        "psnr_y_bd_psnr_db": 2.0503222172547617
+      },
+      "Asymmetric_DCVC-RT_v.1": {
+        "yuv420_bd_rate_pct": -23.671494336274034,
+        "yuv420_bd_psnr_db": 0.5689859153523119,
+        "psnr_y_bd_rate_pct": -20.467732136524365,
+        "psnr_y_bd_psnr_db": 0.5695718560372042
+      },
+      "Asymmetric_DCVC-RT_v.2": {
+        "yuv420_bd_rate_pct": -19.78878233374337,
+        "yuv420_bd_psnr_db": 0.5978456583227385,
+        "psnr_y_bd_rate_pct": -37.72140216207417,
+        "psnr_y_bd_psnr_db": 1.51979921248285
+      }
+    }
+  }
+}
