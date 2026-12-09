@@ -255,6 +255,12 @@
         "yuv420_bd_psnr_db": 2.159569499707258,
         "psnr_y_bd_rate_pct": -66.55425801401684,
         "psnr_y_bd_psnr_db": 3.742287097537038
+      },
+      "Asymmetric_DCVC-RT_v.2.1": {
+        "yuv420_bd_rate_pct": -56.63210794922501,
+        "yuv420_bd_psnr_db": 2.576786263999785,
+        "psnr_y_bd_rate_pct": -66.49631929167936,
+        "psnr_y_bd_psnr_db": 3.8426894354727996
       }
     },
     "h264_x264_veryslow": {
@@ -275,6 +281,12 @@
         "yuv420_bd_psnr_db": 2.381214774996851,
         "psnr_y_bd_rate_pct": -67.84773040187243,
         "psnr_y_bd_psnr_db": 3.9987011292139827
+      },
+      "Asymmetric_DCVC-RT_v.2.1": {
+        "yuv420_bd_rate_pct": -58.84585502365729,
+        "yuv420_bd_psnr_db": 2.808663041447188,
+        "psnr_y_bd_rate_pct": -67.98011027103013,
+        "psnr_y_bd_psnr_db": 4.120429416456794
       }
     },
     "h265_x265_medium": {
@@ -295,6 +307,12 @@
         "yuv420_bd_psnr_db": 0.838637142975072,
         "psnr_y_bd_rate_pct": -44.52232387110966,
         "psnr_y_bd_psnr_db": 1.8708248415956272
+      },
+      "Asymmetric_DCVC-RT_v.2.1": {
+        "yuv420_bd_rate_pct": -32.28119415196471,
+        "yuv420_bd_psnr_db": 1.163813310702514,
+        "psnr_y_bd_rate_pct": -42.95707996153262,
+        "psnr_y_bd_psnr_db": 1.8568828903692085
       }
     },
     "h265_x265_veryslow": {
@@ -315,6 +333,12 @@
         "yuv420_bd_psnr_db": 0.5978456583227385,
         "psnr_y_bd_rate_pct": -37.72140216207417,
         "psnr_y_bd_psnr_db": 1.51979921248285
+      },
+      "Asymmetric_DCVC-RT_v.2.1": {
+        "yuv420_bd_rate_pct": -27.057230919660856,
+        "yuv420_bd_psnr_db": 0.9373273621016635,
+        "psnr_y_bd_rate_pct": -36.76371798311617,
+        "psnr_y_bd_psnr_db": 1.514443305209428
       }
     }
   }
