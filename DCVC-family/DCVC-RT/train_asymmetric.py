@@ -39,7 +39,7 @@ from src.models.asymmetric_dcvc import (
 )
 from src.models.video_model import DMC, qp_shift
 from src.utils.common import create_folder, get_state_dict
-from src.utils.transforms import rgb2ycbcr
+from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -70,9 +70,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--stage",
         type=int,
-        choices=[1, 2],
+        choices=[1, 2, 3],
         default=1,
-        help="Training stage: 1 = Feature KD Distillation, 2 = End-to-End R-D Fine-Tuning.",
+        help="Training stage: 1 = Feature/Multi-Point KD, 2 = Joint R-D, 3 = Long-Sequence R-D.",
     )
     parser.add_argument("--epochs", type=int, default=20, help="Number of training epochs.")
     parser.add_argument("--batch_size", type=int, default=8, help="Mini-batch size.")
@@ -129,9 +129,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--refine_mode",
         type=str,
-        choices=["pixel", "feature"],
+        choices=["pixel", "feature", "wca_large"],
         default="pixel",
-        help="Refinement mode: 'pixel' (v.1 1080p pixel-space) or 'feature' (v.2 1/8-res QP-aware feature-space).",
+        help="Refinement mode: 'pixel' (v.1), 'feature' (v.2), or 'wca_large' (v.3 Cloud WCA-4 + 6x NAFBlock).",
+    )
+    parser.add_argument(
+        "--light_dpb",
+        action="store_true",
+        help="Enable v.3 true asymmetric decoupling: EdgeLightStateUpdater replaces heavy CloudDecoder loop on Edge.",
+    )
+    parser.add_argument(
+        "--dual_colorspace_loss",
+        action="store_true",
+        help="Use DCVC-RT official combined distortion loss: 0.5 * MSE(YCbCr) + 0.5 * MSE(RGB).",
+    )
+    parser.add_argument(
+        "--grad_accum",
+        type=int,
+        default=1,
+        help="Gradient accumulation steps (allows effective batch_size=8 at half peak VRAM).",
     )
     parser.add_argument("--refine_channels", type=int, default=32, help="RefinementNet hidden channels.")
     parser.add_argument("--refine_blocks", type=int, default=4, help="Number of NAFBlocks in RefinementNet.")
@@ -432,8 +448,9 @@ def run_train_step(
     yuv611_loss: bool = False,
     temporal_tau: float = 1.0,
     yuv_weights: Optional[Tuple[float, float, float]] = None,
+    dual_colorspace_loss: bool = False,
 ) -> Tuple[torch.Tensor, dict]:
-    """Execute one multi-frame forward + loss computation for Stage 1 or Stage 2.
+    """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
     Args:
         clip: `(B, T, 3, H, W)` tensor in `[0, 1]`.
@@ -450,6 +467,9 @@ def run_train_step(
 
     ref_frame: Optional[torch.Tensor] = clip[:, 0]
     ref_feature: Optional[torch.Tensor] = None
+    light_ref_frame: Optional[torch.Tensor] = clip[:, 0]
+    light_ref_feature: Optional[torch.Tensor] = None
+    prev_cloud_feat: Optional[torch.Tensor] = None
     num_p_frames = T - 1
 
     # Normalized exponential P-frame weights w_t = tau^(t-1) (MobileNVC Sec. 3.3)
@@ -462,8 +482,9 @@ def run_train_step(
         shift_val = qp_shift[(t - 1) % len(qp_shift)]
         curr_qp = base_qp + shift_val
 
-        # Ground-truth Teacher latent (Stage 1 only) in float32
+        # Ground-truth Teacher latent & ctx_t (Stage 1 only) in float32
         y_teacher = None
+        ctx_t_teacher = None
         if stage == 1:
             assert teacher is not None
             t_out = teacher_encode_latent(
@@ -474,6 +495,7 @@ def run_train_step(
                 qp=curr_qp,
             )
             y_teacher = t_out["y_teacher"]
+            ctx_t_teacher = t_out["ctx_t"]
 
         # Student forward: backbone in bf16 autocast, entropy model strictly in float32
         with torch.amp.autocast(
@@ -487,6 +509,9 @@ def run_train_step(
                 ref_feature=ref_feature,
                 qp=curr_qp,
                 use_noise=True,
+                light_ref_frame=light_ref_frame,
+                light_ref_feature=light_ref_feature,
+                prev_cloud_feat=prev_cloud_feat,
             )
 
         y_student = s_out["y"].float()
@@ -495,7 +520,14 @@ def run_train_step(
         bpp = s_out["bpp"].float()
 
         diff_sq = (x_hat - x_gt_f32).pow(2)
-        if yuv_weights is not None:
+        if dual_colorspace_loss:
+            # DCVC-RT Sec. 5.1 official combined YUV + RGB MSE loss (prevents chroma starvation)
+            mse_yuv = diff_sq.mean(dim=(1, 2, 3))
+            rgb_hat = ycbcr2rgb(x_hat, clamp=False)
+            rgb_gt = ycbcr2rgb(x_gt_f32, clamp=False)
+            mse_rgb = (rgb_hat - rgb_gt).pow(2).mean(dim=(1, 2, 3))
+            mse_per_sample = 0.5 * mse_yuv + 0.5 * mse_rgb
+        elif yuv_weights is not None:
             wy, wu, wv = yuv_weights
             w_tot = wy + wu + wv
             mse_y = diff_sq[:, 0].mean(dim=(1, 2))
@@ -503,7 +535,6 @@ def run_train_step(
             mse_v = diff_sq[:, 2].mean(dim=(1, 2))
             mse_per_sample = (wy * mse_y + wu * mse_u + wv * mse_v) / w_tot
         elif yuv611_loss:
-            # YUV 6:1:1 weighted MSE matching YUV420 PSNR evaluation (MobileNVC Eq. 4)
             mse_y = diff_sq[:, 0].mean(dim=(1, 2))
             mse_u = diff_sq[:, 1].mean(dim=(1, 2))
             mse_v = diff_sq[:, 2].mean(dim=(1, 2))
@@ -513,12 +544,15 @@ def run_train_step(
         mse_x = mse_per_sample.mean()
 
         if stage == 1:
-            # Stage 1: Feature Alignment Distillation
+            # Stage 1: Multi-Point Feature Alignment Distillation (y + ctx_t_light for v.3)
             kd_y = F.mse_loss(y_student, y_teacher.float())
             step_loss = kd_y + 0.1 * mse_x
+            if "ctx_t_light" in s_out and ctx_t_teacher is not None:
+                kd_ctx = F.mse_loss(s_out["ctx_t_light"].float(), ctx_t_teacher.float())
+                step_loss = step_loss + 0.5 * kd_ctx
             metrics["kd_y"] += kd_y.item()
         else:
-            # Stage 2: End-to-End Rate-Distortion Fine-Tuning
+            # Stage 2 / Stage 3: End-to-End Rate-Distortion Fine-Tuning
             lam = compute_lambda_from_qp(
                 base_qp,
                 lambda_min=lambda_min,
@@ -532,9 +566,21 @@ def run_train_step(
         psnr_val = 10.0 * math.log10(1.0 / max(mse_x.item(), 1e-10))
         metrics["psnr"] += psnr_val
 
-        # Advance DPB reference via truncated BPTT (trains feature_adaptor_p for t >= 2)
+        # Advance Cloud DPB via truncated BPTT
         ref_frame = None
         ref_feature = s_out["feature"].detach().float()
+        prev_cloud_feat = s_out["refined_feature"].detach().float()
+
+        # Advance Edge Light DPB (keep 2-step unrolled grad so EdgeLightStateUpdater gets rich R-D/KD grads)
+        if "light_feature" in s_out:
+            light_ref_frame = None
+            lf = s_out["light_feature"].float()
+            if (t % 2) == 0:
+                lf = lf.detach()
+            light_ref_feature = lf
+        else:
+            light_ref_frame = None
+            light_ref_feature = ref_feature
 
     metrics["loss"] = total_loss.item()
     metrics["kd_y"] /= num_p_frames
@@ -560,7 +606,7 @@ def build_models(
     # Force pure PyTorch ops so autograd, bfloat16, and batch_size > 1 work reliably
     set_customized_cuda_inference(False)
 
-    unfreeze_now = bool(args.unfreeze_cloud and args.stage == 2)
+    unfreeze_now = bool(args.unfreeze_cloud and args.stage >= 2)
     student = AsymmetricDCVC(
         channel_scale=args.channel_scale,
         y_mid_channels=args.y_mid_channels if args.y_mid_channels > 0 else None,
@@ -568,6 +614,7 @@ def build_models(
         refine_blocks=args.refine_blocks,
         refine_mode=args.refine_mode,
         unfreeze_cloud=unfreeze_now,
+        light_dpb=args.light_dpb,
     )
 
     state_dict = None
@@ -606,7 +653,7 @@ def build_models(
     frozen_cnt = sum(p.numel() for _, p in student.frozen_named_parameters())
     print(
         f"[Model] Arch: y_mid={student.edge_encoder.ch_y_mid}, refine={args.refine_mode}({args.refine_channels}ch x{args.refine_blocks}), "
-        f"unfreeze_cloud={unfreeze_now} | "
+        f"light_dpb={args.light_dpb}, unfreeze_cloud={unfreeze_now} | "
         f"Trainable: {trainable_cnt / 1e6:.3f} M | Frozen: {frozen_cnt / 1e6:.3f} M"
     )
     return student, teacher
@@ -649,8 +696,9 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
             lambda_min=args.lambda_min,
             lambda_max=args.lambda_max,
             use_bf16=not args.no_bf16,
-            yuv611_loss=(args.yuv611_loss and stg == 2),
-            temporal_tau=(args.temporal_tau if stg == 2 else 1.0),
+            yuv611_loss=(args.yuv611_loss and stg >= 2),
+            temporal_tau=(args.temporal_tau if stg >= 2 else 1.0),
+            dual_colorspace_loss=(args.dual_colorspace_loss and stg >= 2),
         )
         loss.backward()
 
@@ -749,14 +797,16 @@ def main() -> None:
     best_loss = float("inf")
     history = []
 
+    grad_accum = max(1, int(args.grad_accum))
+
     for epoch in range(1, args.epochs + 1):
         student.train()
         epoch_start = time.time()
         running = {"loss": 0.0, "kd_y": 0.0, "mse_x": 0.0, "bpp": 0.0, "psnr": 0.0}
+        optimizer.zero_grad(set_to_none=True)
 
         for step, clip in enumerate(dataloader, start=1):
             clip = clip.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
 
             loss, step_metrics = run_train_step(
                 student=student,
@@ -771,15 +821,18 @@ def main() -> None:
                 yuv611_loss=args.yuv611_loss,
                 temporal_tau=args.temporal_tau,
                 yuv_weights=tuple(args.yuv_weights) if args.yuv_weights is not None else None,
+                dual_colorspace_loss=args.dual_colorspace_loss,
             )
-            loss.backward()
+            (loss / grad_accum).backward()
 
             if epoch == 1 and step == 1:
                 verify_freeze_integrity(student)
 
-            if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(student.trainable_parameters(), args.grad_clip)
-            optimizer.step()
+            if (step % grad_accum == 0) or (step == len(dataloader)):
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(student.trainable_parameters(), args.grad_clip)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             for k in running:
                 running[k] += step_metrics[k]
@@ -820,8 +873,10 @@ def main() -> None:
                 "refine_mode": args.refine_mode,
                 "refine_channels": args.refine_channels,
                 "refine_blocks": args.refine_blocks,
+                "light_dpb": student.light_dpb,
                 "unfreeze_cloud": student.cloud_decoder.unfreeze_cloud,
                 "yuv611_loss": args.yuv611_loss,
+                "dual_colorspace_loss": args.dual_colorspace_loss,
                 "temporal_tau": args.temporal_tau,
                 "seq_len": args.seq_len,
                 "colorspace": args.colorspace,

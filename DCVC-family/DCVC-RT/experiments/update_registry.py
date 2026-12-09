@@ -117,7 +117,7 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "cloud_arch": "獨立 CloudDPB + Cloud-Heavy 擴容合成網路 (Multi-Frame 4x4 Window Cross-Attention WCA-4 + 6x NAFBlock @192ch QP-FiLM)",
         "freeze_policy": "S1: Multi-Point KD (y + ctx_t + light_state); S2: 全雲端聯合微調 (Edge/WCA 1e-4, Cloud 2e-5) + 長序列 seq=16 (vimeo_32) 微調",
         "loss_and_train": "S1: Multi-Point KD (y+ctx_t+state); S2: DCVC-RT 官方 YUV+RGB 雙色彩空間聯合 Loss + τ=1.2 + seq_len=7 -> S3 長序列 seq_len=16",
-        "dataset_epochs": "Vimeo-90K (S1:5Ep seq=3, S2:10Ep seq=7) + Vimeo-32 (S3:3Ep seq=16)",
+        "dataset_epochs": "Vimeo-90K (S1:5Ep seq=3, S2:10Ep seq=7) + Vimeo-32 (S3:2Ep seq=16)",
         "train_hours": "Running",
         "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.3/Asymmetric_DCVC-RT_v.3_stage3_best.pth",
         "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.3/",

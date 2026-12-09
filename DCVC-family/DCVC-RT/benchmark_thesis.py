@@ -837,9 +837,10 @@ def main() -> None:
         ref_ch = arch_cfg.get("refine_channels", cfg.get("refine_channels", 32))
         ref_blk = arch_cfg.get("refine_blocks", cfg.get("refine_blocks", 4))
         ref_mode = arch_cfg.get("refine_mode", cfg.get("refine_mode", "pixel"))
+        light_dpb = arch_cfg.get("light_dpb", cfg.get("light_dpb", False))
         print(
             f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
-            f"refine={ref_mode}({ref_ch}ch x{ref_blk})"
+            f"refine={ref_mode}({ref_ch}ch x{ref_blk}), light_dpb={light_dpb}"
         )
         student = AsymmetricDCVC(
             channel_scale=ch_scale,
@@ -847,6 +848,7 @@ def main() -> None:
             refine_channels=ref_ch,
             refine_blocks=ref_blk,
             refine_mode=ref_mode,
+            light_dpb=light_dpb,
         )
         student.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
         student.load_student_state_dict(student_sd)

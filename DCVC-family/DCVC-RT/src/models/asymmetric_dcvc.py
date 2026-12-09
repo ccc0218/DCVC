@@ -32,6 +32,7 @@ from src.layers.cuda_inference import (
 from src.layers.layers import (
     DepthConvBlock,
     ResidualBlockWithStride2,
+    SubpelConv2x,
     WSiLU,
     WSiLUChunkAdd,
 )
@@ -233,6 +234,33 @@ class EdgeFeatureExtractor(nn.Module):
         ctx = self.conv2(x1)
         return ctx
 
+    def forward_with_ctx_t(
+        self, x: torch.Tensor, quant: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return both `(ctx, ctx_t_edge)` mirroring DCVC-RT `FeatureExtractor`."""
+        x1 = self.conv1(x)
+        ctx_t_edge = x1 * quant if quant is not None else x1
+        ctx = self.conv2(ctx_t_edge)
+        return ctx, ctx_t_edge
+
+
+class EdgeLightStateUpdater(nn.Module):
+    """Lightweight 128-ch DSC state updater replacing heavy 256-ch CloudDecoder loop on Edge (v.3).
+
+    Takes quantized latent `y_hat` (128ch @ H/16 x W/16) and `ctx_edge` (128ch @ H/8 x W/8)
+    and produces the next lightweight temporal state `light_state` (128ch @ H/8 x W/8)
+    at only ~12.5 GMACs (1080p), eliminating ~180 GMACs of hidden CloudDecoder/FE compute on Edge.
+    """
+
+    def __init__(self, ch_y: int = g_ch_y, ch_d_edge: int = g_ch_d // 2):
+        super().__init__()
+        self.up = SubpelConv2x(ch_y, ch_d_edge, kernel_size=3, padding=1)
+        self.fuse = LightweightDepthConvBlock(ch_d_edge * 2, ch_d_edge)
+
+    def forward(self, y_hat: torch.Tensor, ctx_edge: torch.Tensor) -> torch.Tensor:
+        up_feat = self.up(y_hat)
+        return self.fuse(torch.cat((up_feat, ctx_edge), dim=1))
+
 
 class EdgeContextualEncoder(nn.Module):
     """0.5x channel-pruned + DSC mirror of DCVC-RT `Encoder`.
@@ -294,7 +322,12 @@ class EdgeEncoder(nn.Module):
     100% identical to official DCVC-RT `DMC.encoder`.
     """
 
-    def __init__(self, channel_scale: float = 0.5, y_mid_channels: Optional[int] = None):
+    def __init__(
+        self,
+        channel_scale: float = 0.5,
+        y_mid_channels: Optional[int] = None,
+        light_dpb: bool = False,
+    ):
         super().__init__()
         ch_d_edge = max(16, int(round(g_ch_d * channel_scale)))
         ch_y_mid = (
@@ -305,11 +338,13 @@ class EdgeEncoder(nn.Module):
         self.ch_d_edge = ch_d_edge
         self.ch_y_mid = ch_y_mid
         self.ch_y_out = g_ch_y
+        self.light_dpb = bool(light_dpb)
         self.num_qp = CompressionModel.get_qp_num() + extra_qp
 
         self.feature_adaptor_i = LightweightDepthConvBlock(g_ch_src_d, ch_d_edge)
-        # Accepts frozen decoder's 256-ch DPB feature and projects to 128-ch
-        self.feature_adaptor_p = nn.Conv2d(g_ch_d, ch_d_edge, kernel_size=1)
+        # v.3 light_dpb consumes Edge's own 128-ch light state; v.1/v.2 consume Cloud's 256-ch feature
+        in_p_ch = ch_d_edge if self.light_dpb else g_ch_d
+        self.feature_adaptor_p = nn.Conv2d(in_p_ch, ch_d_edge, kernel_size=1)
         self.feature_extractor = EdgeFeatureExtractor(ch_d=ch_d_edge)
         self.encoder = EdgeContextualEncoder(
             ch_src=g_ch_src_d,
@@ -320,6 +355,53 @@ class EdgeEncoder(nn.Module):
 
         self.q_encoder = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
         self.q_feature = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
+
+        if self.light_dpb:
+            self.ctx_t_proj = nn.Conv2d(ch_d_edge, g_ch_d, kernel_size=1)
+            self.light_updater = EdgeLightStateUpdater(ch_y=g_ch_y, ch_d_edge=ch_d_edge)
+        else:
+            self.ctx_t_proj = None
+            self.light_updater = None
+
+    def extract_light_context(
+        self,
+        ref_frame: Optional[torch.Tensor],
+        ref_feature: Optional[torch.Tensor],
+        qp: Union[int, torch.Tensor],
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Extract Edge temporal context `(ctx_edge, ctx_t_light)` for v.3 `light_dpb`."""
+        assert self.light_dpb and self.ctx_t_proj is not None
+        if ref_feature is not None:
+            B = ref_feature.shape[0]
+            device = ref_feature.device
+            feat = self.feature_adaptor_p(ref_feature.to(dtype=dtype))
+        elif ref_frame is not None:
+            B = ref_frame.shape[0]
+            device = ref_frame.device
+            feat = self.feature_adaptor_i(F.pixel_unshuffle(ref_frame.to(dtype=dtype), 8))
+        else:
+            raise ValueError("Either ref_frame or ref_feature must be provided.")
+        q_feat = _select_q_param(self.q_feature, qp, B, device, dtype)
+        ctx_edge, ctx_t_edge = self.feature_extractor.forward_with_ctx_t(feat, q_feat)
+        ctx_t_light = self.ctx_t_proj(ctx_t_edge)
+        return ctx_edge, ctx_t_light
+
+    def update_light_state(self, y_hat: torch.Tensor, ctx_edge: torch.Tensor) -> torch.Tensor:
+        """Compute next lightweight Edge DPB state `(B, ch_d_edge, H/8, W/8)`."""
+        assert self.light_dpb and self.light_updater is not None
+        return self.light_updater(y_hat, ctx_edge)
+
+    def set_light_loop_dtype(self, dtype: torch.dtype) -> None:
+        """Keep shared light-loop submodules in a deterministic dtype (float32) for rANS sync."""
+        self.feature_adaptor_i.to(dtype=dtype)
+        self.feature_adaptor_p.to(dtype=dtype)
+        self.feature_extractor.to(dtype=dtype)
+        self.q_feature.data = self.q_feature.data.to(dtype=dtype)
+        if self.ctx_t_proj is not None:
+            self.ctx_t_proj.to(dtype=dtype)
+        if self.light_updater is not None:
+            self.light_updater.to(dtype=dtype)
 
     @torch.no_grad()
     def init_qp_from_pretrained_dmc(self, dmc_state_dict: Dict[str, torch.Tensor]) -> None:
@@ -521,6 +603,112 @@ class QPFeatureRefinementNet(nn.Module):
         return feat + self.outro(h)
 
 
+class WindowCrossAttention2d(nn.Module):
+    """4x4 Window Cross-Attention (WCA-4, Effortless Cross-Platform Tab. 3) at 1/8 resolution.
+
+    Queries come from current Cloud decoder features; Keys/Values come from the
+    previous Cloud frame's high-capacity features to mine multi-frame details
+    strictly on the Cloud GPU (0 Edge MACs).
+    """
+
+    def __init__(self, dim: int = 192, window_size: int = 4, num_heads: int = 6):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.ws = window_size
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+
+        self.norm_q = LayerNorm2d(dim)
+        self.norm_kv = LayerNorm2d(dim)
+        self.q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=True)
+        self.kv_proj = nn.Conv2d(dim, dim * 2, kernel_size=1, bias=True)
+        self.out_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.full((1, dim, 1, 1), 0.1))
+
+    def forward(self, curr: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = curr.shape
+        ws = self.ws
+        pad_h = (ws - H % ws) % ws
+        pad_w = (ws - W % ws) % ws
+
+        q_in = self.q_proj(self.norm_q(curr))
+        kv_in = self.kv_proj(self.norm_kv(prev))
+        if pad_h > 0 or pad_w > 0:
+            q_in = F.pad(q_in, (0, pad_w, 0, pad_h), mode="replicate")
+            kv_in = F.pad(kv_in, (0, pad_w, 0, pad_h), mode="replicate")
+
+        Hp, Wp = q_in.shape[-2], q_in.shape[-1]
+        nh, nw = Hp // ws, Wp // ws
+        k_in, v_in = kv_in.chunk(2, dim=1)
+
+        def _win_part(t: torch.Tensor) -> torch.Tensor:
+            # (B, C, nh*ws, nw*ws) -> (B*nh*nw, num_heads, ws*ws, head_dim)
+            t = t.view(B, self.num_heads, self.head_dim, nh, ws, nw, ws)
+            t = t.permute(0, 3, 5, 1, 4, 6, 2).contiguous()
+            return t.view(B * nh * nw, self.num_heads, ws * ws, self.head_dim)
+
+        q = _win_part(q_in)
+        k = _win_part(k_in)
+        v = _win_part(v_in)
+
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.view(B, nh, nw, self.num_heads, ws, ws, self.head_dim)
+        attn = attn.permute(0, 3, 6, 1, 4, 2, 5).contiguous().view(B, C, Hp, Wp)
+        if pad_h > 0 or pad_w > 0:
+            attn = attn[:, :, :H, :W]
+        return curr + self.out_proj(attn) * self.alpha
+
+
+class CloudWCARefinementNet(nn.Module):
+    """Cloud-Heavy Multi-Frame WCA-4 + Expanded QP-FiLM Synthesis Network (v.3, 0 Edge MACs).
+
+    Combines:
+      - Multi-frame 4x4 Window Cross-Attention (`WCA-4`) between current and previous
+        Cloud decoder features at 1/8 resolution.
+      - Expanded 192-ch x 6 NAFBlocks with QP FiLM conditioning (`DCVC-RT-Large` capacity shift).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = g_ch_d,
+        mid_channels: int = 192,
+        num_blocks: int = 6,
+        window_size: int = 4,
+        num_heads: int = 6,
+        num_qp: int = 72,
+    ):
+        super().__init__()
+        self.qp_embed = nn.Embedding(num_qp, mid_channels * 2)
+        nn.init.zeros_(self.qp_embed.weight)
+        self.intro_curr = nn.Conv2d(in_channels, mid_channels, kernel_size=1)
+        self.intro_prev = nn.Conv2d(in_channels, mid_channels, kernel_size=1)
+        self.wca = WindowCrossAttention2d(dim=mid_channels, window_size=window_size, num_heads=num_heads)
+        self.blocks = nn.Sequential(*[NAFBlock(mid_channels) for _ in range(num_blocks)])
+        self.outro = nn.Conv2d(mid_channels, in_channels, kernel_size=1)
+
+        nn.init.normal_(self.outro.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(self.outro.bias)
+
+    def forward(
+        self,
+        feat: torch.Tensor,
+        qp: Union[int, torch.Tensor],
+        prev_feat: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        B = feat.shape[0]
+        qp_idx = _qp_to_index_tensor(qp, B, feat.device).clamp(0, self.qp_embed.num_embeddings - 1)
+        gamma_beta = self.qp_embed(qp_idx).to(dtype=feat.dtype).unsqueeze(-1).unsqueeze(-1)
+        gamma, beta = gamma_beta.chunk(2, dim=1)
+
+        h_curr = self.intro_curr(feat)
+        h_prev = self.intro_prev(prev_feat if prev_feat is not None else feat)
+        h = h_curr * (1.0 + gamma) + beta
+        h = self.wca(h, h_prev)
+        h = self.blocks(h)
+        return feat + self.outro(h)
+
+
 # ---------------------------------------------------------------------------
 # Cloud Decoder (Frozen Pretrained DCVC-RT Decoder + Entropy Model + Refinement)
 # ---------------------------------------------------------------------------
@@ -575,7 +763,7 @@ class CloudDecoder(CompressionModel):
         unfreeze_cloud: bool = False,
     ):
         super().__init__(z_channel=g_ch_z, extra_qp=extra_qp)
-        assert refine_mode in ("pixel", "feature"), f"Invalid refine_mode: {refine_mode}"
+        assert refine_mode in ("pixel", "feature", "wca_large"), f"Invalid refine_mode: {refine_mode}"
         self.qp_shift = qp_shift
         self.refine_mode = refine_mode
         self.unfreeze_cloud = False
@@ -597,8 +785,17 @@ class CloudDecoder(CompressionModel):
         self.q_feature = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_d, 1, 1)))
         self.q_recon = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_recon, 1, 1)))
 
-        # Trainable refinement module (v.1 pixel-space or v.2 1/8-res QP-aware feature-space)
-        if refine_mode == "feature":
+        # Trainable refinement module (v.1 pixel, v.2 1/8 feature, v.3 Cloud-Heavy WCA-4 + 6x NAFBlock)
+        if refine_mode == "wca_large":
+            self.refinement_net = CloudWCARefinementNet(
+                in_channels=g_ch_d,
+                mid_channels=refine_channels,
+                num_blocks=refine_blocks,
+                window_size=4,
+                num_heads=6 if refine_channels % 6 == 0 else 4,
+                num_qp=self.get_qp_num() + extra_qp,
+            )
+        elif refine_mode == "feature":
             self.refinement_net = QPFeatureRefinementNet(
                 in_channels=g_ch_d,
                 mid_channels=refine_channels,
@@ -617,8 +814,9 @@ class CloudDecoder(CompressionModel):
         if unfreeze_cloud:
             self.set_cloud_unfreeze(True)
 
-        # Decoder-side Decoded Picture Buffer (DPB)
+        # Decoder-side Decoded Picture Buffer (DPB) + multi-frame WCA reference cache
         self.dpb: List[RefFrame] = []
+        self.prev_cloud_feat: Optional[torch.Tensor] = None
         self.max_dpb_size = 1
         self.curr_poc = 0
 
@@ -756,6 +954,7 @@ class CloudDecoder(CompressionModel):
 
     def clear_dpb(self) -> None:
         self.dpb.clear()
+        self.prev_cloud_feat = None
 
     def set_curr_poc(self, poc: int) -> None:
         self.curr_poc = poc
@@ -824,6 +1023,8 @@ class CloudDecoder(CompressionModel):
             feat_in = dpb[0].feature
             if self.refine_mode == "feature":
                 feat_in = self.refinement_net(feat_in, last_qp)
+            elif self.refine_mode == "wca_large":
+                feat_in = self.refinement_net(feat_in, last_qp, prev_feat=self.prev_cloud_feat)
             dpb[0].frame = self.recon_generation_net(feat_in, q_recon).clamp_(0.0, 1.0)
             dpb[0].feature = None
 
@@ -930,8 +1131,9 @@ class CloudDecoder(CompressionModel):
         y_hat: torch.Tensor,
         ctx: torch.Tensor,
         qp: Union[int, torch.Tensor],
+        prev_cloud_feat: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Decode quantized latent `y_hat` + refine in pixel (v.1) or 1/8 feature (v.2) space."""
+        """Decode quantized latent `y_hat` + refine in pixel (v.1), 1/8 feature (v.2), or WCA-4 (v.3)."""
         B = y_hat.shape[0]
         device = y_hat.device
         dtype = y_hat.dtype
@@ -940,11 +1142,19 @@ class CloudDecoder(CompressionModel):
 
         with torch_ops_context():
             feature = self.decoder.forward_torch(y_hat, ctx, q_dec)
-            if self.refine_mode == "feature":
+            if self.refine_mode == "wca_large":
+                prev_in = prev_cloud_feat.to(dtype=feature.dtype) if prev_cloud_feat is not None else None
+                refined_feature = self.refinement_net(feature, qp, prev_feat=prev_in)
+                self._last_refined_feature = refined_feature
+                x_hat_refined = self.recon_generation_net.forward_torch(refined_feature, q_recon)
+                x_hat_raw = x_hat_refined
+            elif self.refine_mode == "feature":
                 refined_feature = self.refinement_net(feature, qp)
+                self._last_refined_feature = refined_feature
                 x_hat_refined = self.recon_generation_net.forward_torch(refined_feature, q_recon)
                 x_hat_raw = x_hat_refined
             else:
+                self._last_refined_feature = feature
                 x_hat_raw = self.recon_generation_net.forward_torch(feature, q_recon)
                 x_hat_refined = self.refinement_net(x_hat_raw)
 
@@ -984,8 +1194,14 @@ class CloudDecoder(CompressionModel):
         return x_hat_refined
 
     @torch.no_grad()
-    def decompress(self, bit_stream: bytes, sps: Dict, qp: int) -> Dict[str, torch.Tensor]:
-        """Decompress actual `.bin` rANS bitstream strictly in float32 + RefinementNet."""
+    def decompress(
+        self,
+        bit_stream: bytes,
+        sps: Dict,
+        qp: int,
+        external_ctx_t: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Decompress actual `.bin` rANS bitstream strictly in float32 + Cloud Refinement."""
         dtype = torch.float32
         device = next(self.parameters()).device
 
@@ -1000,16 +1216,26 @@ class CloudDecoder(CompressionModel):
             self.bit_estimator_z.decode_z(z_size, qp)
 
             feature = self.apply_feature_adaptor().to(dtype=dtype)
-            c1, ctx_t = self.feature_extractor.forward_part1(feature, q_feature)
+            c1, ctx_t_cloud = self.feature_extractor.forward_part1(feature, q_feature)
+            ctx_t_ent = external_ctx_t.to(device=device, dtype=dtype) if external_ctx_t is not None else ctx_t_cloud
 
             z_hat = self.bit_estimator_z.get_z(z_size, device, dtype)
-            params = self.res_prior_param_decoder(z_hat, ctx_t)
+            params = self.res_prior_param_decoder(z_hat, ctx_t_ent)
             infos = self.decompress_prior_2x_part1(params)
 
             ctx = self.feature_extractor.forward_part2(c1)
             y_hat = self.decompress_prior_2x_part2(params, self.y_spatial_prior, infos)
 
-            if self.refine_mode == "feature":
+            if self.refine_mode == "wca_large":
+                dec_feature = self.decoder(y_hat, ctx, q_decoder)
+                refined_feature = self.refinement_net(dec_feature, qp, prev_feat=self.prev_cloud_feat)
+                x_hat_refined = torch.clamp(
+                    self.recon_generation_net(refined_feature, q_recon), 0.0, 1.0
+                )
+                x_hat_raw = x_hat_refined
+                self.prev_cloud_feat = refined_feature
+                self.add_ref_frame(dec_feature, x_hat_refined)
+            elif self.refine_mode == "feature":
                 dec_feature = self.decoder(y_hat, ctx, q_decoder)
                 refined_feature = self.refinement_net(dec_feature, qp)
                 x_hat_refined = torch.clamp(
@@ -1055,6 +1281,7 @@ class AsymmetricDCVC(nn.Module):
         refine_blocks: int = 4,
         refine_mode: str = "pixel",
         unfreeze_cloud: bool = False,
+        light_dpb: bool = False,
     ):
         super().__init__()
         self.channel_scale = channel_scale
@@ -1062,9 +1289,11 @@ class AsymmetricDCVC(nn.Module):
         self.refine_channels = refine_channels
         self.refine_blocks = refine_blocks
         self.refine_mode = refine_mode
+        self.light_dpb = bool(light_dpb)
         self.edge_encoder = EdgeEncoder(
             channel_scale=channel_scale,
             y_mid_channels=y_mid_channels,
+            light_dpb=self.light_dpb,
         )
         self.cloud_decoder = CloudDecoder(
             refine_channels=refine_channels,
@@ -1074,6 +1303,8 @@ class AsymmetricDCVC(nn.Module):
         )
         # Dedicated encoder-side DPB (decoupled from cloud_decoder.dpb)
         self.enc_dpb: List[RefFrame] = []
+        # Decoder-side mirror of Edge's light DPB when light_dpb=True (v.3)
+        self.dec_light_dpb: List[RefFrame] = []
         self.max_dpb_size = 1
         self.enc_curr_poc = 0
 
@@ -1131,6 +1362,7 @@ class AsymmetricDCVC(nn.Module):
                 "refine_blocks": self.refine_blocks,
                 "refine_mode": self.refine_mode,
                 "unfreeze_cloud": self.cloud_decoder.unfreeze_cloud,
+                "light_dpb": self.light_dpb,
             },
         }
         if self.cloud_decoder.unfreeze_cloud:
@@ -1169,6 +1401,7 @@ class AsymmetricDCVC(nn.Module):
 
     def clear_dec_dpb(self) -> None:
         self.cloud_decoder.clear_dpb()
+        self.dec_light_dpb.clear()
 
     def clear_dpb(self) -> None:
         self.clear_enc_dpb()
@@ -1178,19 +1411,28 @@ class AsymmetricDCVC(nn.Module):
         self.enc_curr_poc = poc
         self.cloud_decoder.set_curr_poc(poc)
 
+    def _push_dpb(
+        self,
+        dpb_list: List[RefFrame],
+        poc: int,
+        feature: Optional[torch.Tensor],
+        frame: Optional[torch.Tensor],
+    ) -> None:
+        ref = RefFrame()
+        ref.poc = poc
+        ref.frame = frame
+        ref.feature = feature
+        if len(dpb_list) >= self.max_dpb_size:
+            dpb_list.pop(-1)
+        dpb_list.insert(0, ref)
+
     def add_enc_ref_frame(
         self,
         feature: Optional[torch.Tensor] = None,
         frame: Optional[torch.Tensor] = None,
         increase_poc: bool = True,
     ) -> None:
-        ref = RefFrame()
-        ref.poc = self.enc_curr_poc
-        ref.frame = frame
-        ref.feature = feature
-        if len(self.enc_dpb) >= self.max_dpb_size:
-            self.enc_dpb.pop(-1)
-        self.enc_dpb.insert(0, ref)
+        self._push_dpb(self.enc_dpb, self.enc_curr_poc, feature, frame)
         if increase_poc:
             self.enc_curr_poc += 1
 
@@ -1200,6 +1442,9 @@ class AsymmetricDCVC(nn.Module):
         frame: Optional[torch.Tensor] = None,
         increase_poc: bool = True,
     ) -> None:
+        if self.light_dpb and feature is None and frame is not None:
+            # I-frame initialization for decoder's mirrored light DPB
+            self._push_dpb(self.dec_light_dpb, self.cloud_decoder.curr_poc, None, frame)
         self.cloud_decoder.add_ref_frame(feature=feature, frame=frame, increase_poc=increase_poc)
 
     def add_ref_frame(
@@ -1212,6 +1457,9 @@ class AsymmetricDCVC(nn.Module):
         self.add_dec_ref_frame(feature=feature, frame=frame, increase_poc=increase_poc)
 
     def prepare_feature_adaptor_i(self, last_qp: int) -> None:
+        if self.light_dpb:
+            # Edge has no ReconGeneration in light_dpb mode; light_dpb runs drift-free
+            return
         self.cloud_decoder.prepare_feature_adaptor_i_on_dpb(self.enc_dpb, last_qp)
 
     def reset_dec_ref_feature(self) -> None:
@@ -1229,6 +1477,9 @@ class AsymmetricDCVC(nn.Module):
         ref_feature: Optional[torch.Tensor] = None,
         qp: Union[int, torch.Tensor] = 32,
         use_noise: bool = True,
+        light_ref_frame: Optional[torch.Tensor] = None,
+        light_ref_feature: Optional[torch.Tensor] = None,
+        prev_cloud_feat: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Differentiable end-to-end forward pass supporting bfloat16 autocast.
 
@@ -1246,46 +1497,86 @@ class AsymmetricDCVC(nn.Module):
         if ref_frame_in is not None and (pad_r > 0 or pad_b > 0):
             ref_frame_in = replicate_pad(ref_frame_in, pad_b, pad_r)
 
-        with torch_ops_context():
-            # 1. Lightweight EdgeEncoder -> latent y (exact shape: B x 128 x H_pad/16 x W_pad/16)
-            y = self.edge_encoder(
-                x_in,
-                ref_frame=ref_frame_in,
-                ref_feature=ref_feature,
-                qp=qp,
-            )
+        l_ref_frame_in = light_ref_frame if light_ref_frame is not None else ref_frame
+        if l_ref_frame_in is not None and (pad_r > 0 or pad_b > 0):
+            l_ref_frame_in = replicate_pad(l_ref_frame_in, pad_b, pad_r)
 
-            # 2. Frozen context extraction (no gradients needed into frozen context weights)
-            with torch.no_grad():
-                ctx, ctx_t = self.cloud_decoder.extract_context(
+        ctx_t_light = None
+        light_next_feature = None
+
+        with torch_ops_context():
+            if self.light_dpb:
+                # v.3 True Asymmetric Decoupling: Edge extracts BOTH ctx_edge and ctx_t_light
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    ctx_edge, ctx_t_light = self.edge_encoder.extract_light_context(
+                        ref_frame=l_ref_frame_in,
+                        ref_feature=light_ref_feature,
+                        qp=qp,
+                        dtype=torch.float32,
+                    )
+                B = x_in.shape[0]
+                q_enc = _select_q_param(self.edge_encoder.q_encoder, qp, B, x_in.device, x_in.dtype)
+                y = self.edge_encoder.encoder(x_in, ctx_edge.to(dtype=x_in.dtype), q_enc)
+
+                # Cloud-side context (completely decoupled from Edge)
+                with torch.no_grad():
+                    ctx, _ = self.cloud_decoder.extract_context(
+                        ref_frame=ref_frame_in,
+                        ref_feature=ref_feature,
+                        qp=qp,
+                        dtype=torch.float32,
+                    )
+
+                # Entropy Model strictly in float32 using Edge's ctx_t_light
+                ent_out = self.cloud_decoder.entropy_bottleneck_differentiable(
+                    y=y,
+                    ctx_t=ctx_t_light,
+                    qp=qp,
+                    frame_hw=(orig_h, orig_w),
+                    use_noise=use_noise,
+                )
+
+                # Edge lightweight state update (replaces heavy 256-ch CloudDecoder loop on Edge)
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    light_next_feature = self.edge_encoder.update_light_state(
+                        ent_out["y_hat"].float(), ctx_edge.float()
+                    )
+            else:
+                # v.1 / v.2 path
+                y = self.edge_encoder(
+                    x_in,
                     ref_frame=ref_frame_in,
                     ref_feature=ref_feature,
                     qp=qp,
-                    dtype=torch.float32,
+                )
+                with torch.no_grad():
+                    ctx, ctx_t = self.cloud_decoder.extract_context(
+                        ref_frame=ref_frame_in,
+                        ref_feature=ref_feature,
+                        qp=qp,
+                        dtype=torch.float32,
+                    )
+                ent_out = self.cloud_decoder.entropy_bottleneck_differentiable(
+                    y=y,
+                    ctx_t=ctx_t,
+                    qp=qp,
+                    frame_hw=(orig_h, orig_w),
+                    use_noise=use_noise,
                 )
 
-            # 3. Entropy Model strictly in float32
-            ent_out = self.cloud_decoder.entropy_bottleneck_differentiable(
-                y=y,
-                ctx_t=ctx_t,
-                qp=qp,
-                frame_hw=(orig_h, orig_w),
-                use_noise=use_noise,
-            )
-
-            # 4. Frozen Decoder + ReconGeneration + Trainable RefinementNet
-            # Match autocast dtype if active, else float32
+            # Cloud Decoder + Multi-Frame WCA / Refinement + ReconGeneration
             x_hat_refined, x_hat_raw, dec_feature = self.cloud_decoder.forward_decode_latent(
                 y_hat=ent_out["y_hat"],
                 ctx=ctx,
                 qp=qp,
+                prev_cloud_feat=prev_cloud_feat,
             )
 
         if pad_r > 0 or pad_b > 0:
             x_hat_refined = x_hat_refined[:, :, :orig_h, :orig_w]
             x_hat_raw = x_hat_raw[:, :, :orig_h, :orig_w]
 
-        return {
+        out_dict = {
             "y": y,
             "y_hat": ent_out["y_hat"],
             "z_hat": ent_out["z_hat"],
@@ -1295,7 +1586,13 @@ class AsymmetricDCVC(nn.Module):
             "x_hat_raw": x_hat_raw,
             "x_hat": x_hat_refined,
             "feature": dec_feature,
+            "refined_feature": getattr(self.cloud_decoder, "_last_refined_feature", dec_feature),
         }
+        if ctx_t_light is not None:
+            out_dict["ctx_t_light"] = ctx_t_light
+        if light_next_feature is not None:
+            out_dict["light_feature"] = light_next_feature
+        return out_dict
 
     # ----- Real `.bin` Bitstream Compression & Decompression -----
 
@@ -1308,72 +1605,107 @@ class AsymmetricDCVC(nn.Module):
     ) -> Dict[str, Union[bytes, torch.Tensor]]:
         """Compress padded frame `x` into a DCVC-RT-compatible rANS bitstream.
 
-        When `fp16_encoder=True`, `EdgeEncoder` executes strictly in `float16`,
-        and the resulting latent `y` is cast to `float32` right before entering
-        the frozen `float32` Entropy Model to guarantee zero cross-precision
-        bitstream divergence against `float32` `CloudDecoder.decompress()`.
+        When `light_dpb=True` (v.3), Edge NEVER executes CloudDecoder's heavy
+        256-ch `feature_extractor` or `decoder`; it runs only `EdgeEncoder` +
+        `EdgeLightStateUpdater` + FP32 Entropy Model.
         """
         device = x.device
         ref = self.enc_dpb[0]
 
         with torch_ops_context():
-            # 1. EdgeEncoder (FP16 or FP32)
-            if fp16_encoder:
-                enc_dtype = torch.float16
-                if next(self.edge_encoder.parameters()).dtype != enc_dtype:
-                    self.edge_encoder.to(dtype=enc_dtype)
-                x_enc = x.to(dtype=enc_dtype)
-                ref_frame_enc = ref.frame.to(dtype=enc_dtype) if ref.frame is not None else None
-                ref_feat_enc = ref.feature.to(dtype=enc_dtype) if ref.feature is not None else None
+            if self.light_dpb:
+                # Keep shared light-loop strictly float32 so Edge & Cloud ctx_t_light are bit-exact
+                self.edge_encoder.set_light_loop_dtype(torch.float32)
+                ctx_edge, ctx_t_light = self.edge_encoder.extract_light_context(
+                    ref_frame=ref.frame,
+                    ref_feature=ref.feature,
+                    qp=qp,
+                    dtype=torch.float32,
+                )
+
+                enc_dtype = torch.float16 if fp16_encoder else torch.float32
+                if next(self.edge_encoder.encoder.parameters()).dtype != enc_dtype:
+                    self.edge_encoder.encoder.to(dtype=enc_dtype)
+                    self.edge_encoder.q_encoder.data = self.edge_encoder.q_encoder.data.to(dtype=enc_dtype)
+
+                q_enc = _select_q_param(self.edge_encoder.q_encoder, qp, x.shape[0], device, enc_dtype)
+                y_raw = self.edge_encoder.encoder(
+                    x.to(dtype=enc_dtype), ctx_edge.to(dtype=enc_dtype), q_enc
+                )
+                y = y_raw.to(dtype=torch.float32)
+
+                # Entropy Model strictly in float32 using Edge's ctx_t_light
+                hyper_inp = self.cloud_decoder.pad_for_y(y)
+                z = self.cloud_decoder.hyper_encoder(hyper_inp)
+                z_hat, z_hat_write = round_and_to_int8(z)
+
+                params = self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t_light)
+                y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
+                    y, params, self.cloud_decoder.y_spatial_prior
+                )
+
+                # Lightweight Edge state update (~12.5 GMACs; ZERO heavy CloudDecoder calls!)
+                light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge)
+
+                # rANS Bitstream Encoding
+                self.cloud_decoder.entropy_coder.reset()
+                self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
+                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
+                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
+                self.cloud_decoder.entropy_coder.flush()
+                bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
+
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device=device)
+
+                self.add_enc_ref_frame(light_next, None)
             else:
-                enc_dtype = torch.float32
+                # v.1 / v.2 path
+                enc_dtype = torch.float16 if fp16_encoder else torch.float32
                 if next(self.edge_encoder.parameters()).dtype != enc_dtype:
                     self.edge_encoder.to(dtype=enc_dtype)
                 x_enc = x.to(dtype=enc_dtype)
                 ref_frame_enc = ref.frame.to(dtype=enc_dtype) if ref.frame is not None else None
                 ref_feat_enc = ref.feature.to(dtype=enc_dtype) if ref.feature is not None else None
 
-            y_raw = self.edge_encoder(
-                x_enc,
-                ref_frame=ref_frame_enc,
-                ref_feature=ref_feat_enc,
-                qp=qp,
-            )
+                y_raw = self.edge_encoder(
+                    x_enc,
+                    ref_frame=ref_frame_enc,
+                    ref_feature=ref_feat_enc,
+                    qp=qp,
+                )
 
-            # 2. Frozen Entropy Model strictly in float32
-            y = y_raw.to(dtype=torch.float32)
-            q_decoder = self.cloud_decoder.q_decoder[qp : qp + 1].to(device=device, dtype=torch.float32)
-            q_feature = self.cloud_decoder.q_feature[qp : qp + 1].to(device=device, dtype=torch.float32)
+                y = y_raw.to(dtype=torch.float32)
+                q_decoder = self.cloud_decoder.q_decoder[qp : qp + 1].to(device=device, dtype=torch.float32)
+                q_feature = self.cloud_decoder.q_feature[qp : qp + 1].to(device=device, dtype=torch.float32)
 
-            feature_ctx = self.cloud_decoder.apply_feature_adaptor_from_dpb(self.enc_dpb).to(
-                dtype=torch.float32
-            )
-            ctx, ctx_t = self.cloud_decoder.feature_extractor(feature_ctx, q_feature)
+                feature_ctx = self.cloud_decoder.apply_feature_adaptor_from_dpb(self.enc_dpb).to(
+                    dtype=torch.float32
+                )
+                ctx, ctx_t = self.cloud_decoder.feature_extractor(feature_ctx, q_feature)
 
-            hyper_inp = self.cloud_decoder.pad_for_y(y)
-            z = self.cloud_decoder.hyper_encoder(hyper_inp)
-            z_hat, z_hat_write = round_and_to_int8(z)
+                hyper_inp = self.cloud_decoder.pad_for_y(y)
+                z = self.cloud_decoder.hyper_encoder(hyper_inp)
+                z_hat, z_hat_write = round_and_to_int8(z)
 
-            params = self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t)
-            y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
-                y, params, self.cloud_decoder.y_spatial_prior
-            )
+                params = self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t)
+                y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
+                    y, params, self.cloud_decoder.y_spatial_prior
+                )
 
-            # Update encoder-side DPB using frozen decoder feature (exact match with CloudDecoder)
-            feature_next = self.cloud_decoder.decoder(y_hat, ctx, q_decoder)
+                feature_next = self.cloud_decoder.decoder(y_hat, ctx, q_decoder)
 
-            # rANS Bitstream Encoding (CPU arithmetic coder)
-            self.cloud_decoder.entropy_coder.reset()
-            self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
-            self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
-            self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
-            self.cloud_decoder.entropy_coder.flush()
-            bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
+                self.cloud_decoder.entropy_coder.reset()
+                self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
+                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
+                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
+                self.cloud_decoder.entropy_coder.flush()
+                bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
 
-            if device.type == "cuda":
-                torch.cuda.synchronize(device=device)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device=device)
 
-            self.add_enc_ref_frame(feature_next, None)
+                self.add_enc_ref_frame(feature_next, None)
 
         return {
             "bit_stream": bit_stream,
@@ -1383,7 +1715,29 @@ class AsymmetricDCVC(nn.Module):
 
     @torch.no_grad()
     def decompress(self, bit_stream: bytes, sps: Dict, qp: int) -> Dict[str, torch.Tensor]:
-        """Decompress `.bin` bitstream using CloudDecoder (float32) + RefinementNet."""
+        """Decompress `.bin` bitstream using CloudDecoder (float32) + Cloud Refinement."""
+        if self.light_dpb:
+            with torch_ops_context():
+                self.edge_encoder.set_light_loop_dtype(torch.float32)
+                lref = self.dec_light_dpb[0]
+                ctx_edge, ctx_t_light = self.edge_encoder.extract_light_context(
+                    ref_frame=lref.frame,
+                    ref_feature=lref.feature,
+                    qp=qp,
+                    dtype=torch.float32,
+                )
+            dec_out = self.cloud_decoder.decompress(
+                bit_stream=bit_stream,
+                sps=sps,
+                qp=qp,
+                external_ctx_t=ctx_t_light,
+            )
+            with torch_ops_context():
+                light_next = self.edge_encoder.update_light_state(
+                    dec_out["y_hat"].to(dtype=torch.float32), ctx_edge
+                )
+            self._push_dpb(self.dec_light_dpb, self.cloud_decoder.curr_poc, light_next, None)
+            return dec_out
         return self.cloud_decoder.decompress(bit_stream=bit_stream, sps=sps, qp=qp)
 
 
