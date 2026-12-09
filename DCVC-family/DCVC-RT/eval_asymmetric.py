@@ -222,6 +222,10 @@ class _CloudDecoderFullWrapper(nn.Module):
         q_dec = self.cloud_decoder.q_decoder[self.qp : self.qp + 1].to(dtype=y_hat.dtype)
         q_rec = self.cloud_decoder.q_recon[self.qp : self.qp + 1].to(dtype=y_hat.dtype)
         feat = self.cloud_decoder.decoder.forward_torch(y_hat, ctx, q_dec)
+        if getattr(self.cloud_decoder, "refine_mode", "pixel") == "feature":
+            if self.include_refinement:
+                feat = self.cloud_decoder.refinement_net(feat, self.qp)
+            return self.cloud_decoder.recon_generation_net.forward_torch(feat, q_rec)
         x_hat_raw = self.cloud_decoder.recon_generation_net.forward_torch(feat, q_rec)
         if self.include_refinement:
             return self.cloud_decoder.refinement_net(x_hat_raw)
@@ -364,12 +368,22 @@ def run_complexity_profile(
     edge_enc_ctx = _EdgeContextualOnlyWrapper(student_f32, qp=qp).to(device).eval()
     m_edge_ctx, p_edge_ctx, _ = profile_module_macs_params(edge_enc_ctx, (x, ctx_edge))
 
-    # 3. CloudDecoder (frozen only), RefinementNet (alone), and CloudDecoder + RefinementNet
+    # 3. CloudDecoder (base), RefinementNet (alone), and CloudDecoder + RefinementNet
     cloud_frozen = _CloudDecoderFullWrapper(student_f32, qp=qp, include_refinement=False).to(device).eval()
     m_cloud_frozen, _, _ = profile_module_macs_params(cloud_frozen, (y_hat, ref_frame, z_hat))
-    p_cloud_frozen = sum(p.numel() for _, p in student_f32.cloud_decoder.frozen_named_parameters())
+    p_cloud_frozen = sum(
+        p.numel()
+        for n, p in student_f32.cloud_decoder.named_parameters()
+        if not n.startswith("refinement_net.")
+    )
 
-    m_refine, p_refine, _ = profile_module_macs_params(student_f32.cloud_decoder.refinement_net, (x,))
+    if getattr(student_f32.cloud_decoder, "refine_mode", "pixel") == "feature":
+        feat_ref_in = torch.randn((1, g_ch_d, h_pad // 8, w_pad // 8), device=device, dtype=torch.float32)
+        m_refine, p_refine, _ = profile_module_macs_params(
+            student_f32.cloud_decoder.refinement_net, (feat_ref_in, qp)
+        )
+    else:
+        m_refine, p_refine, _ = profile_module_macs_params(student_f32.cloud_decoder.refinement_net, (x,))
 
     cloud_total = _CloudDecoderFullWrapper(student_f32, qp=qp, include_refinement=True).to(device).eval()
     m_cloud_total, p_cloud_total, _ = profile_module_macs_params(cloud_total, (y_hat, ref_frame, z_hat))
