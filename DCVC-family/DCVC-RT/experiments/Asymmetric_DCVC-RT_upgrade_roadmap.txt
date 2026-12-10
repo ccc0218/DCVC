@@ -69,28 +69,29 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
   - Cloud Dec FPS 隨碼率回復正常而升至 28-35 FPS，跨精度 max|Δy_hat| = 0.0。
 
 ================================================================================
-[核心創新章節] Asymmetric_DCVC-RT_v.3 (真非對稱解耦：邊端去解碼閉環 + 雲端 Large 擴容與 WCA-4)
+[已完工] Asymmetric_DCVC-RT_v.3 (真非對稱解耦首版：邊端去解碼閉環 + 雲端 WCA-4)
 ================================================================================
-■ 對應參考論文：
-  - DCVC-RT [1] Table 5 (揭示邊端隱藏 Decoder/FE 開銷) & Table 8 (DCVC-RT-Large 多省 -9.8% BD-Rate)
-  - Distributed-DVC [4] & DNVC-FC [5] (分散式編碼解耦、解碼端 SI/多幀特徵融合)
-  - Effortless Cross-Platform [6] Table 3 (WCA-4 視窗跨注意力)
-  - DCVC-UF [3] Table 2 (長序列訓練 seq_len=16~32 額外省 -8.2% BD-Rate)
-■ 三大原創結構升級（碩論核心貢獻，跳脫單純剪枝）：
-  1. [邊端卸載隱藏解碼迴圈 (Light-DPB / Asymmetric Feedback)]
-     - 移除 Edge 端 `compress()` 內原本偷跑的 256ch 重型 `CloudDecoder` 迴圈，
-       改以極輕量 1/8 尺度 `EdgeLightRefUpdate` (~5 GMACs) 維持邊端時域參考，
-       讓「邊端完整推論路徑 (EdgeFE + EdgeEnc + LightRefUpdate)」真實總算力壓低至 <= 55 GMACs。
-  2. [雲端主動擴容 (CloudDecoder-Large + Multi-Frame WCA-4)]
-     - 善用 RTX 5090 (32GB) 充沛算力，將雲端 `Decoder` / `ReconGeneration` 擴容至 384ch
-       並於 1/8 特徵域加入多幀視窗跨注意力 (WCA-4) 與前幀高解析度特徵融合，
-       將 Cloud / Edge 非對稱算力比推升至 15x ~ 20x，以雲端大腦硬補邊端損失。
-  3. [長序列微調 + 全標準資料集評測]
-     - 接續伺服器 `/workspace/G/vimeo_32` 與 `/workspace/G/BVI-DVC` 進行 `seq_len=16~32` 長序列微調。
-     - 完整評測 HEVC Class B (5 seq) + UVG (7 seq)，同步對照 x264 / x265 / HM / VTM / DCVC-DC / MobileNVC / DCVC-RT。
-■ 預期目標：
-  - 邊端完整路徑 <= 55 GMACs (真正可全速部署於 Xavier NX 21 TOPS)
-  - 綜合 YUV420 壓縮率逼近 DCVC-RT、正式超越 H.266/VTM 與 DCVC-DC (2642G)。
+■ 實測結果 (Kimono 1080p, 32 幀)：
+  - Edge 完整閉環：57.31 GMACs (-77.29%, 0 隱藏重型 CloudDecoder) -> 實機編碼暴衝 88.33 FPS (原版 2.0x!)
+  - Cloud：416.07 GMACs (多幀 WCA-4 + 6x192ch QP-FiLM)，Dec 21.27 FPS，max|Δy_hat|=0.0
+  - 壓縮率：YUV420 BD-Rate +129.23% vs DCVC-RT (贏 H.264 -38.2%、打平 x265 medium -0.31%)
+■ 診斷瓶頸：
+  (1) Light-DPB 僅 1 層且缺 QP 調變，加上 S1 無碼率約束導致 S1 bpp 暴增至 0.326；
+  (2) S2 僅 10 Ep 未收斂完且 0.5*RGB Loss 未調降 λ 導致 bpp 右移 2x。
+
+================================================================================
+[執行中] Asymmetric_DCVC-RT_v.3.1 (壓縮率救回版：QP 強化 3 層 Light-DPB + 碼率感知蒸餾)
+================================================================================
+■ 目標：維持邊端完整閉環 < 21 TOPS (75.11 GMACs, 4.51 TFLOPS@30fps, 較原版 -70.23%) 與真高速編碼，
+  同時徹底救回壓縮率，追求大贏 H.265 (x265) 25%-35%+ 並刷新歷代最佳 BD-Rate。
+■ 四大精準升級：
+  1. EdgeLightStateUpdater 由 1 層升至 3 層 DSC + QP 調變 (q_light_dec，溫啟動自原版 q_decoder)，
+     EdgeFE part1 升至 3 層 + 空間 ctx_t_head，完整邊端閉環 75.11 GMACs 仍穩合 Xavier NX 21 TOPS。
+  2. Stage 1 (6 Ep, seq=3) 啟用「碼率感知多點蒸餾」：Loss = kd_y + 1.0*kd_ctx_t + 0.15*bpp + 0.1*mse_x，
+     從第一天就抑制 ctx_t_light 的碼率膨脹。
+  3. Stage 2 (15 Ep, seq=7 充分收斂) 改用 0.75*YUV + 0.25*RGB 雙空間 Loss 搭配校準 λ∈[40, 4200] + τ=1.2，
+     兼顧高亮度、飽滿 U/V 色度與準確碼率區間 [0.007, 0.080]。
+  4. 保留雲端多幀 WCA-4 + 6x192ch 擴容與跨精度 FP16->FP32 零誤差 (max|Δy_hat|=0.0)。
 
 ================================================================================
 [系統部署章節] Asymmetric_DCVC-RT_v.4 (操作複雜度優化 + 跨平台核心解法 + Jetson Xavier NX 實機部署)

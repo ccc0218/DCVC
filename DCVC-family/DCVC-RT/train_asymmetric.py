@@ -136,12 +136,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--light_dpb",
         action="store_true",
-        help="Enable v.3 true asymmetric decoupling: EdgeLightStateUpdater replaces heavy CloudDecoder loop on Edge.",
+        help="Enable v.3/v.3.1 true asymmetric decoupling: EdgeLightStateUpdater replaces heavy CloudDecoder loop on Edge.",
+    )
+    parser.add_argument(
+        "--light_updater_blocks",
+        type=int,
+        default=1,
+        help="Number of DSC blocks in EdgeLightStateUpdater (v.3=1, v.3.1=3 with QP modulation).",
+    )
+    parser.add_argument(
+        "--fe_part1_blocks",
+        type=int,
+        default=2,
+        help="Number of DSC blocks in EdgeFeatureExtractor.conv1 feeding ctx_t_light (v.3=2, v.3.1=3).",
     )
     parser.add_argument(
         "--dual_colorspace_loss",
         action="store_true",
-        help="Use DCVC-RT official combined distortion loss: 0.5 * MSE(YCbCr) + 0.5 * MSE(RGB).",
+        help="Use combined distortion loss: (1-w)*MSE(YCbCr) + w*MSE(RGB).",
+    )
+    parser.add_argument(
+        "--rgb_loss_weight",
+        type=float,
+        default=0.5,
+        help="RGB MSE weight w when --dual_colorspace_loss is enabled (v.3=0.5, v.3.1=0.25).",
+    )
+    parser.add_argument(
+        "--kd_bpp_weight",
+        type=float,
+        default=0.0,
+        help="Optional bitrate regularization weight during Stage 1 KD (v.3.1=0.15 prevents ctx_t_light bpp spike).",
     )
     parser.add_argument(
         "--grad_accum",
@@ -449,6 +473,8 @@ def run_train_step(
     temporal_tau: float = 1.0,
     yuv_weights: Optional[Tuple[float, float, float]] = None,
     dual_colorspace_loss: bool = False,
+    rgb_loss_weight: float = 0.5,
+    kd_bpp_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
@@ -521,12 +547,13 @@ def run_train_step(
 
         diff_sq = (x_hat - x_gt_f32).pow(2)
         if dual_colorspace_loss:
-            # DCVC-RT Sec. 5.1 official combined YUV + RGB MSE loss (prevents chroma starvation)
+            # Combined YUV + RGB MSE loss (prevents chroma starvation while controlling lambda scale)
             mse_yuv = diff_sq.mean(dim=(1, 2, 3))
             rgb_hat = ycbcr2rgb(x_hat, clamp=False)
             rgb_gt = ycbcr2rgb(x_gt_f32, clamp=False)
             mse_rgb = (rgb_hat - rgb_gt).pow(2).mean(dim=(1, 2, 3))
-            mse_per_sample = 0.5 * mse_yuv + 0.5 * mse_rgb
+            w_rgb = float(rgb_loss_weight)
+            mse_per_sample = (1.0 - w_rgb) * mse_yuv + w_rgb * mse_rgb
         elif yuv_weights is not None:
             wy, wu, wv = yuv_weights
             w_tot = wy + wu + wv
@@ -544,12 +571,14 @@ def run_train_step(
         mse_x = mse_per_sample.mean()
 
         if stage == 1:
-            # Stage 1: Multi-Point Feature Alignment Distillation (y + ctx_t_light for v.3)
+            # Stage 1: Multi-Point + Rate-Aware Feature Alignment Distillation
             kd_y = F.mse_loss(y_student, y_teacher.float())
             step_loss = kd_y + 0.1 * mse_x
             if "ctx_t_light" in s_out and ctx_t_teacher is not None:
                 kd_ctx = F.mse_loss(s_out["ctx_t_light"].float(), ctx_t_teacher.float())
-                step_loss = step_loss + 0.5 * kd_ctx
+                step_loss = step_loss + 1.0 * kd_ctx
+            if kd_bpp_weight > 0.0:
+                step_loss = step_loss + float(kd_bpp_weight) * bpp
             metrics["kd_y"] += kd_y.item()
         else:
             # Stage 2 / Stage 3: End-to-End Rate-Distortion Fine-Tuning
@@ -615,6 +644,8 @@ def build_models(
         refine_mode=args.refine_mode,
         unfreeze_cloud=unfreeze_now,
         light_dpb=args.light_dpb,
+        light_updater_blocks=args.light_updater_blocks,
+        fe_part1_blocks=args.fe_part1_blocks,
     )
 
     state_dict = None
@@ -699,6 +730,8 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
             yuv611_loss=(args.yuv611_loss and stg >= 2),
             temporal_tau=(args.temporal_tau if stg >= 2 else 1.0),
             dual_colorspace_loss=(args.dual_colorspace_loss and stg >= 2),
+            rgb_loss_weight=args.rgb_loss_weight,
+            kd_bpp_weight=(args.kd_bpp_weight if stg == 1 else 0.0),
         )
         loss.backward()
 
@@ -822,6 +855,8 @@ def main() -> None:
                 temporal_tau=args.temporal_tau,
                 yuv_weights=tuple(args.yuv_weights) if args.yuv_weights is not None else None,
                 dual_colorspace_loss=args.dual_colorspace_loss,
+                rgb_loss_weight=args.rgb_loss_weight,
+                kd_bpp_weight=(args.kd_bpp_weight if args.stage == 1 else 0.0),
             )
             (loss / grad_accum).backward()
 
@@ -874,9 +909,12 @@ def main() -> None:
                 "refine_channels": args.refine_channels,
                 "refine_blocks": args.refine_blocks,
                 "light_dpb": student.light_dpb,
+                "light_updater_blocks": student.light_updater_blocks,
+                "fe_part1_blocks": student.fe_part1_blocks,
                 "unfreeze_cloud": student.cloud_decoder.unfreeze_cloud,
                 "yuv611_loss": args.yuv611_loss,
                 "dual_colorspace_loss": args.dual_colorspace_loss,
+                "rgb_loss_weight": args.rgb_loss_weight,
                 "temporal_tau": args.temporal_tau,
                 "seq_len": args.seq_len,
                 "colorspace": args.colorspace,

@@ -213,12 +213,12 @@ class LightweightDepthConvBlock(nn.Module):
 class EdgeFeatureExtractor(nn.Module):
     """0.5x channel-pruned mirror of DCVC-RT `FeatureExtractor` (256 -> 128)."""
 
-    def __init__(self, ch_d: int = g_ch_d // 2):
+    def __init__(self, ch_d: int = g_ch_d // 2, part1_blocks: int = 2):
         super().__init__()
         self.ch_d = ch_d
+        self.part1_blocks = max(2, int(part1_blocks))
         self.conv1 = nn.Sequential(
-            LightweightDepthConvBlock(ch_d, ch_d),
-            LightweightDepthConvBlock(ch_d, ch_d),
+            *[LightweightDepthConvBlock(ch_d, ch_d) for _ in range(self.part1_blocks)]
         )
         self.conv2 = nn.Sequential(
             LightweightDepthConvBlock(ch_d, ch_d),
@@ -245,21 +245,50 @@ class EdgeFeatureExtractor(nn.Module):
 
 
 class EdgeLightStateUpdater(nn.Module):
-    """Lightweight 128-ch DSC state updater replacing heavy 256-ch CloudDecoder loop on Edge (v.3).
+    """Lightweight 128-ch DSC state updater replacing heavy 256-ch CloudDecoder loop on Edge (v.3/v.3.1).
 
-    Takes quantized latent `y_hat` (128ch @ H/16 x W/16) and `ctx_edge` (128ch @ H/8 x W/8)
-    and produces the next lightweight temporal state `light_state` (128ch @ H/8 x W/8)
-    at only ~12.5 GMACs (1080p), eliminating ~180 GMACs of hidden CloudDecoder/FE compute on Edge.
+    v.3: `num_blocks=1` (~10.2 GMACs).
+    v.3.1: `num_blocks=3` + QP-conditioned `q_light_dec` + 1x1 out_conv (~22 GMACs),
+           mirroring DCVC-RT Decoder's 3-block + QP-scaled structure at 1/3 the MACs.
     """
 
-    def __init__(self, ch_y: int = g_ch_y, ch_d_edge: int = g_ch_d // 2):
+    def __init__(
+        self,
+        ch_y: int = g_ch_y,
+        ch_d_edge: int = g_ch_d // 2,
+        num_blocks: int = 1,
+        num_qp: int = 72,
+    ):
         super().__init__()
+        self.num_blocks = max(1, int(num_blocks))
+        self.ch_d_edge = ch_d_edge
         self.up = SubpelConv2x(ch_y, ch_d_edge, kernel_size=3, padding=1)
-        self.fuse = LightweightDepthConvBlock(ch_d_edge * 2, ch_d_edge)
+        if self.num_blocks == 1:
+            self.fuse = LightweightDepthConvBlock(ch_d_edge * 2, ch_d_edge)
+            self.out_conv = None
+            self.q_light_dec = None
+        else:
+            blocks = [LightweightDepthConvBlock(ch_d_edge * 2, ch_d_edge)]
+            for _ in range(self.num_blocks - 1):
+                blocks.append(LightweightDepthConvBlock(ch_d_edge, ch_d_edge))
+            self.fuse = nn.Sequential(*blocks)
+            self.out_conv = nn.Conv2d(ch_d_edge, ch_d_edge, kernel_size=1)
+            self.q_light_dec = nn.Parameter(torch.ones((num_qp, ch_d_edge, 1, 1)))
 
-    def forward(self, y_hat: torch.Tensor, ctx_edge: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        y_hat: torch.Tensor,
+        ctx_edge: torch.Tensor,
+        qp: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
         up_feat = self.up(y_hat)
-        return self.fuse(torch.cat((up_feat, ctx_edge), dim=1))
+        out = self.fuse(torch.cat((up_feat, ctx_edge), dim=1))
+        if self.out_conv is not None:
+            out = self.out_conv(out)
+        if self.q_light_dec is not None and qp is not None:
+            q_scale = _select_q_param(self.q_light_dec, qp, out.shape[0], out.device, out.dtype)
+            out = out * q_scale
+        return out
 
 
 class EdgeContextualEncoder(nn.Module):
@@ -327,6 +356,8 @@ class EdgeEncoder(nn.Module):
         channel_scale: float = 0.5,
         y_mid_channels: Optional[int] = None,
         light_dpb: bool = False,
+        light_updater_blocks: int = 1,
+        fe_part1_blocks: int = 2,
     ):
         super().__init__()
         ch_d_edge = max(16, int(round(g_ch_d * channel_scale)))
@@ -339,13 +370,17 @@ class EdgeEncoder(nn.Module):
         self.ch_y_mid = ch_y_mid
         self.ch_y_out = g_ch_y
         self.light_dpb = bool(light_dpb)
+        self.light_updater_blocks = max(1, int(light_updater_blocks))
+        self.fe_part1_blocks = max(2, int(fe_part1_blocks))
         self.num_qp = CompressionModel.get_qp_num() + extra_qp
 
         self.feature_adaptor_i = LightweightDepthConvBlock(g_ch_src_d, ch_d_edge)
-        # v.3 light_dpb consumes Edge's own 128-ch light state; v.1/v.2 consume Cloud's 256-ch feature
+        # v.3/v.3.1 light_dpb consumes Edge's own 128-ch light state; v.1/v.2 consume Cloud's 256-ch feature
         in_p_ch = ch_d_edge if self.light_dpb else g_ch_d
         self.feature_adaptor_p = nn.Conv2d(in_p_ch, ch_d_edge, kernel_size=1)
-        self.feature_extractor = EdgeFeatureExtractor(ch_d=ch_d_edge)
+        self.feature_extractor = EdgeFeatureExtractor(
+            ch_d=ch_d_edge, part1_blocks=self.fe_part1_blocks
+        )
         self.encoder = EdgeContextualEncoder(
             ch_src=g_ch_src_d,
             ch_d=ch_d_edge,
@@ -357,8 +392,19 @@ class EdgeEncoder(nn.Module):
         self.q_feature = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
 
         if self.light_dpb:
-            self.ctx_t_proj = nn.Conv2d(ch_d_edge, g_ch_d, kernel_size=1)
-            self.light_updater = EdgeLightStateUpdater(ch_y=g_ch_y, ch_d_edge=ch_d_edge)
+            if self.light_updater_blocks > 1:
+                self.ctx_t_proj = nn.Sequential(
+                    LightweightDepthConvBlock(ch_d_edge, ch_d_edge),
+                    nn.Conv2d(ch_d_edge, g_ch_d, kernel_size=1),
+                )
+            else:
+                self.ctx_t_proj = nn.Conv2d(ch_d_edge, g_ch_d, kernel_size=1)
+            self.light_updater = EdgeLightStateUpdater(
+                ch_y=g_ch_y,
+                ch_d_edge=ch_d_edge,
+                num_blocks=self.light_updater_blocks,
+                num_qp=self.num_qp,
+            )
         else:
             self.ctx_t_proj = None
             self.light_updater = None
@@ -370,7 +416,7 @@ class EdgeEncoder(nn.Module):
         qp: Union[int, torch.Tensor],
         dtype: torch.dtype,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Extract Edge temporal context `(ctx_edge, ctx_t_light)` for v.3 `light_dpb`."""
+        """Extract Edge temporal context `(ctx_edge, ctx_t_light)` for v.3/v.3.1 `light_dpb`."""
         assert self.light_dpb and self.ctx_t_proj is not None
         if ref_feature is not None:
             B = ref_feature.shape[0]
@@ -387,10 +433,15 @@ class EdgeEncoder(nn.Module):
         ctx_t_light = self.ctx_t_proj(ctx_t_edge)
         return ctx_edge, ctx_t_light
 
-    def update_light_state(self, y_hat: torch.Tensor, ctx_edge: torch.Tensor) -> torch.Tensor:
+    def update_light_state(
+        self,
+        y_hat: torch.Tensor,
+        ctx_edge: torch.Tensor,
+        qp: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
         """Compute next lightweight Edge DPB state `(B, ch_d_edge, H/8, W/8)`."""
         assert self.light_dpb and self.light_updater is not None
-        return self.light_updater(y_hat, ctx_edge)
+        return self.light_updater(y_hat, ctx_edge, qp=qp)
 
     def set_light_loop_dtype(self, dtype: torch.dtype) -> None:
         """Keep shared light-loop submodules in a deterministic dtype (float32) for rANS sync."""
@@ -422,6 +473,18 @@ class EdgeEncoder(nn.Module):
             else:
                 init_qf = src_qf[:, : self.ch_d_edge]
             self.q_feature.data.copy_(init_qf.to(self.q_feature.dtype))
+
+        if (
+            self.light_updater is not None
+            and getattr(self.light_updater, "q_light_dec", None) is not None
+            and "q_decoder" in dmc_state_dict
+        ):
+            src_qd = dmc_state_dict["q_decoder"].float()
+            if src_qd.shape[1] == self.ch_d_edge * 2:
+                init_qd = 0.5 * (src_qd[:, 0::2] + src_qd[:, 1::2])
+            else:
+                init_qd = src_qd[:, : self.ch_d_edge]
+            self.light_updater.q_light_dec.data.copy_(init_qd.to(self.light_updater.q_light_dec.dtype))
 
     def forward(
         self,
@@ -1282,6 +1345,8 @@ class AsymmetricDCVC(nn.Module):
         refine_mode: str = "pixel",
         unfreeze_cloud: bool = False,
         light_dpb: bool = False,
+        light_updater_blocks: int = 1,
+        fe_part1_blocks: int = 2,
     ):
         super().__init__()
         self.channel_scale = channel_scale
@@ -1290,10 +1355,14 @@ class AsymmetricDCVC(nn.Module):
         self.refine_blocks = refine_blocks
         self.refine_mode = refine_mode
         self.light_dpb = bool(light_dpb)
+        self.light_updater_blocks = max(1, int(light_updater_blocks))
+        self.fe_part1_blocks = max(2, int(fe_part1_blocks))
         self.edge_encoder = EdgeEncoder(
             channel_scale=channel_scale,
             y_mid_channels=y_mid_channels,
             light_dpb=self.light_dpb,
+            light_updater_blocks=self.light_updater_blocks,
+            fe_part1_blocks=self.fe_part1_blocks,
         )
         self.cloud_decoder = CloudDecoder(
             refine_channels=refine_channels,
@@ -1363,6 +1432,8 @@ class AsymmetricDCVC(nn.Module):
                 "refine_mode": self.refine_mode,
                 "unfreeze_cloud": self.cloud_decoder.unfreeze_cloud,
                 "light_dpb": self.light_dpb,
+                "light_updater_blocks": self.light_updater_blocks,
+                "fe_part1_blocks": self.fe_part1_blocks,
             },
         }
         if self.cloud_decoder.unfreeze_cloud:
@@ -1539,7 +1610,7 @@ class AsymmetricDCVC(nn.Module):
                 # Edge lightweight state update (replaces heavy 256-ch CloudDecoder loop on Edge)
                 with torch.amp.autocast(device_type=x.device.type, enabled=False):
                     light_next_feature = self.edge_encoder.update_light_state(
-                        ent_out["y_hat"].float(), ctx_edge.float()
+                        ent_out["y_hat"].float(), ctx_edge.float(), qp=qp
                     )
             else:
                 # v.1 / v.2 path
@@ -1644,8 +1715,8 @@ class AsymmetricDCVC(nn.Module):
                     y, params, self.cloud_decoder.y_spatial_prior
                 )
 
-                # Lightweight Edge state update (~12.5 GMACs; ZERO heavy CloudDecoder calls!)
-                light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge)
+                # Lightweight Edge state update (ZERO heavy CloudDecoder calls!)
+                light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge, qp=qp)
 
                 # rANS Bitstream Encoding
                 self.cloud_decoder.entropy_coder.reset()
@@ -1734,7 +1805,7 @@ class AsymmetricDCVC(nn.Module):
             )
             with torch_ops_context():
                 light_next = self.edge_encoder.update_light_state(
-                    dec_out["y_hat"].to(dtype=torch.float32), ctx_edge
+                    dec_out["y_hat"].to(dtype=torch.float32), ctx_edge, qp=qp
                 )
             self._push_dpb(self.dec_light_dpb, self.cloud_decoder.curr_poc, light_next, None)
             return dec_out
