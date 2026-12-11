@@ -772,6 +772,31 @@ class CloudWCARefinementNet(nn.Module):
         return feat + self.outro(h)
 
 
+class CloudContextFusion(nn.Module):
+    """Cloud-side Dual-DPB Context Fusion adapter (v.3.2+, ZERO Edge MACs).
+
+    Fuses Edge's bit-exact mirrored `ctx_edge` (128ch) into Cloud's `ctx_cloud` (256ch)
+    before `CloudDecoder.decoder` so Cloud decodes `y_hat` conditioned on the aligned
+    temporal context that Edge actually used during encoding, eliminating the Frame-2
+    Dual-DPB conditioning split. Near-zero residual initialization ensures seamless
+    warm-start from v.3.1 checkpoints.
+    """
+
+    def __init__(self, cloud_ch: int = g_ch_d, edge_ch: int = 128, mid_ch: int = 128):
+        super().__init__()
+        self.proj_in = nn.Conv2d(cloud_ch + edge_ch, mid_ch, kernel_size=1, bias=True)
+        self.dw = nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, groups=mid_ch, bias=True)
+        self.act = nn.SiLU(inplace=True)
+        self.proj_out = nn.Conv2d(mid_ch, cloud_ch, kernel_size=1, bias=True)
+        nn.init.normal_(self.proj_out.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(self.proj_out.bias)
+
+    def forward(self, ctx_cloud: torch.Tensor, ctx_edge: torch.Tensor) -> torch.Tensor:
+        h = self.proj_in(torch.cat((ctx_cloud, ctx_edge.to(dtype=ctx_cloud.dtype)), dim=1))
+        h = self.act(self.dw(h))
+        return ctx_cloud + self.proj_out(h)
+
+
 # ---------------------------------------------------------------------------
 # Cloud Decoder (Frozen Pretrained DCVC-RT Decoder + Entropy Model + Refinement)
 # ---------------------------------------------------------------------------
@@ -818,18 +843,32 @@ class CloudDecoder(CompressionModel):
         "q_recon",
     )
 
+    # Extra Cloud context extractor modules unfrozen when ctx_fusion=True (v.3.2+)
+    _CTX_UNFREEZE_SUBMODULES = (
+        "feature_adaptor_i",
+        "feature_adaptor_p",
+        "feature_extractor",
+    )
+    _CTX_UNFREEZE_PARAMS = (
+        "q_feature",
+    )
+
     def __init__(
         self,
         refine_channels: int = 32,
         refine_blocks: int = 4,
         refine_mode: str = "pixel",
         unfreeze_cloud: bool = False,
+        ctx_fusion: bool = False,
+        edge_ctx_channels: int = 128,
     ):
         super().__init__(z_channel=g_ch_z, extra_qp=extra_qp)
         assert refine_mode in ("pixel", "feature", "wca_large"), f"Invalid refine_mode: {refine_mode}"
         self.qp_shift = qp_shift
         self.refine_mode = refine_mode
         self.unfreeze_cloud = False
+        self.ctx_fusion_enabled = bool(ctx_fusion)
+        self.edge_ctx_channels = int(edge_ctx_channels)
 
         # Exact DCVC-RT pretrained architecture (excluding original `encoder` & `q_encoder`)
         self.feature_adaptor_i = DepthConvBlock(g_ch_src_d, g_ch_d)
@@ -847,6 +886,13 @@ class CloudDecoder(CompressionModel):
         self.q_decoder = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_d, 1, 1)))
         self.q_feature = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_d, 1, 1)))
         self.q_recon = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, g_ch_recon, 1, 1)))
+
+        # Optional v.3.2+ Cloud-side Context Fusion (fuses Edge ctx_edge into Cloud ctx)
+        self.ctx_fusion: Optional[CloudContextFusion] = (
+            CloudContextFusion(cloud_ch=g_ch_d, edge_ch=self.edge_ctx_channels, mid_ch=128)
+            if self.ctx_fusion_enabled
+            else None
+        )
 
         # Trainable refinement module (v.1 pixel, v.2 1/8 feature, v.3 Cloud-Heavy WCA-4 + 6x NAFBlock)
         if refine_mode == "wca_large":
@@ -883,19 +929,31 @@ class CloudDecoder(CompressionModel):
         self.max_dpb_size = 1
         self.curr_poc = 0
 
+    def _active_unfreeze_submodules(self) -> Tuple[str, ...]:
+        if not self.unfreeze_cloud:
+            return ()
+        if self.ctx_fusion_enabled:
+            return self._JOINT_UNFREEZE_SUBMODULES + self._CTX_UNFREEZE_SUBMODULES
+        return self._JOINT_UNFREEZE_SUBMODULES
+
+    def _active_unfreeze_params(self) -> Tuple[str, ...]:
+        if not self.unfreeze_cloud:
+            return ()
+        if self.ctx_fusion_enabled:
+            return self._JOINT_UNFREEZE_PARAMS + self._CTX_UNFREEZE_PARAMS
+        return self._JOINT_UNFREEZE_PARAMS
+
     def _active_frozen_submodules(self) -> Tuple[str, ...]:
         if not self.unfreeze_cloud:
             return self._FROZEN_SUBMODULE_NAMES
-        return tuple(
-            n for n in self._FROZEN_SUBMODULE_NAMES if n not in self._JOINT_UNFREEZE_SUBMODULES
-        )
+        unfrozen = set(self._active_unfreeze_submodules())
+        return tuple(n for n in self._FROZEN_SUBMODULE_NAMES if n not in unfrozen)
 
     def _active_frozen_params(self) -> Tuple[str, ...]:
         if not self.unfreeze_cloud:
             return self._FROZEN_PARAM_NAMES
-        return tuple(
-            n for n in self._FROZEN_PARAM_NAMES if n not in self._JOINT_UNFREEZE_PARAMS
-        )
+        unfrozen = set(self._active_unfreeze_params())
+        return tuple(n for n in self._FROZEN_PARAM_NAMES if n not in unfrozen)
 
     def freeze_pretrained(self) -> None:
         """Strictly freeze all official DCVC-RT pretrained parameters."""
@@ -914,22 +972,22 @@ class CloudDecoder(CompressionModel):
         self.freeze_pretrained()
         self.unfreeze_cloud = bool(enabled)
         if self.unfreeze_cloud:
-            for name in self._JOINT_UNFREEZE_SUBMODULES:
+            for name in self._active_unfreeze_submodules():
                 mod = getattr(self, name)
                 for p in mod.parameters():
                     p.requires_grad_(True)
-            for name in self._JOINT_UNFREEZE_PARAMS:
+            for name in self._active_unfreeze_params():
                 p = getattr(self, name)
                 p.requires_grad_(True)
 
     def unfrozen_cloud_parameters(self) -> List[nn.Parameter]:
-        """Return trainable pretrained CloudDecoder parameters (excluding refinement_net)."""
+        """Return trainable pretrained CloudDecoder parameters (excluding refinement_net & ctx_fusion)."""
         if not self.unfreeze_cloud:
             return []
         params: List[nn.Parameter] = []
-        for name in self._JOINT_UNFREEZE_SUBMODULES:
+        for name in self._active_unfreeze_submodules():
             params.extend(p for p in getattr(self, name).parameters() if p.requires_grad)
-        for name in self._JOINT_UNFREEZE_PARAMS:
+        for name in self._active_unfreeze_params():
             p = getattr(self, name)
             if p.requires_grad:
                 params.append(p)
@@ -938,9 +996,9 @@ class CloudDecoder(CompressionModel):
     def get_unfrozen_cloud_state_dict(self) -> Dict[str, Union[Dict[str, torch.Tensor], torch.Tensor]]:
         """Export fine-tuned CloudDecoder submodule weights for compact v.2+ checkpointing."""
         state: Dict[str, Union[Dict[str, torch.Tensor], torch.Tensor]] = {}
-        for name in self._JOINT_UNFREEZE_SUBMODULES:
+        for name in self._active_unfreeze_submodules():
             state[name] = getattr(self, name).state_dict()
-        for name in self._JOINT_UNFREEZE_PARAMS:
+        for name in self._active_unfreeze_params():
             state[name] = getattr(self, name).detach().cpu()
         return state
 
@@ -948,10 +1006,12 @@ class CloudDecoder(CompressionModel):
         self, state: Dict[str, Union[Dict[str, torch.Tensor], torch.Tensor]]
     ) -> None:
         """Load fine-tuned CloudDecoder submodule weights."""
-        for name in self._JOINT_UNFREEZE_SUBMODULES:
+        all_mods = self._JOINT_UNFREEZE_SUBMODULES + self._CTX_UNFREEZE_SUBMODULES
+        all_params = self._JOINT_UNFREEZE_PARAMS + self._CTX_UNFREEZE_PARAMS
+        for name in all_mods:
             if name in state:
                 getattr(self, name).load_state_dict(state[name], strict=True)
-        for name in self._JOINT_UNFREEZE_PARAMS:
+        for name in all_params:
             if name in state:
                 param = getattr(self, name)
                 param.data.copy_(state[name].to(device=param.device, dtype=param.dtype))
@@ -961,7 +1021,7 @@ class CloudDecoder(CompressionModel):
         frozen_mods = set(self._active_frozen_submodules())
         frozen_pnames = set(self._active_frozen_params())
         for name, param in self.named_parameters():
-            if name.startswith("refinement_net."):
+            if name.startswith("refinement_net.") or name.startswith("ctx_fusion."):
                 continue
             top = name.split(".", 1)[0]
             if top in frozen_mods or name in frozen_pnames:
@@ -973,6 +1033,8 @@ class CloudDecoder(CompressionModel):
         for name in self._active_frozen_submodules():
             getattr(self, name).eval()
         self.refinement_net.train(mode)
+        if self.ctx_fusion is not None:
+            self.ctx_fusion.train(mode)
         return self
 
     def load_pretrained_dmc(self, state_dict: Dict[str, torch.Tensor]) -> None:
@@ -984,7 +1046,9 @@ class CloudDecoder(CompressionModel):
             if not k.startswith("encoder.") and k != "q_encoder"
         }
         missing, unexpected = self.load_state_dict(filtered, strict=False)
-        non_refine_missing = [k for k in missing if not k.startswith("refinement_net.")]
+        non_refine_missing = [
+            k for k in missing if not k.startswith("refinement_net.") and not k.startswith("ctx_fusion.")
+        ]
         if non_refine_missing or unexpected:
             raise RuntimeError(
                 f"Pretrained DMC checkpoint mismatch! "
@@ -1195,8 +1259,9 @@ class CloudDecoder(CompressionModel):
         ctx: torch.Tensor,
         qp: Union[int, torch.Tensor],
         prev_cloud_feat: Optional[torch.Tensor] = None,
+        external_ctx_edge: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Decode quantized latent `y_hat` + refine in pixel (v.1), 1/8 feature (v.2), or WCA-4 (v.3)."""
+        """Decode quantized latent `y_hat` + refine in pixel (v.1), 1/8 feature (v.2), or WCA-4 (v.3+)."""
         B = y_hat.shape[0]
         device = y_hat.device
         dtype = y_hat.dtype
@@ -1204,7 +1269,10 @@ class CloudDecoder(CompressionModel):
         q_recon = _select_q_param(self.q_recon, qp, B, device, dtype)
 
         with torch_ops_context():
-            feature = self.decoder.forward_torch(y_hat, ctx, q_dec)
+            ctx_in = ctx.to(dtype=dtype)
+            if self.ctx_fusion is not None and external_ctx_edge is not None:
+                ctx_in = self.ctx_fusion(ctx_in, external_ctx_edge.to(dtype=dtype))
+            feature = self.decoder.forward_torch(y_hat, ctx_in, q_dec)
             if self.refine_mode == "wca_large":
                 prev_in = prev_cloud_feat.to(dtype=feature.dtype) if prev_cloud_feat is not None else None
                 refined_feature = self.refinement_net(feature, qp, prev_feat=prev_in)
@@ -1263,6 +1331,7 @@ class CloudDecoder(CompressionModel):
         sps: Dict,
         qp: int,
         external_ctx_t: Optional[torch.Tensor] = None,
+        external_ctx_edge: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Decompress actual `.bin` rANS bitstream strictly in float32 + Cloud Refinement."""
         dtype = torch.float32
@@ -1287,6 +1356,8 @@ class CloudDecoder(CompressionModel):
             infos = self.decompress_prior_2x_part1(params)
 
             ctx = self.feature_extractor.forward_part2(c1)
+            if self.ctx_fusion is not None and external_ctx_edge is not None:
+                ctx = self.ctx_fusion(ctx, external_ctx_edge.to(device=device, dtype=dtype))
             y_hat = self.decompress_prior_2x_part2(params, self.y_spatial_prior, infos)
 
             if self.refine_mode == "wca_large":
@@ -1347,6 +1418,7 @@ class AsymmetricDCVC(nn.Module):
         light_dpb: bool = False,
         light_updater_blocks: int = 1,
         fe_part1_blocks: int = 2,
+        ctx_fusion: bool = False,
     ):
         super().__init__()
         self.channel_scale = channel_scale
@@ -1357,6 +1429,7 @@ class AsymmetricDCVC(nn.Module):
         self.light_dpb = bool(light_dpb)
         self.light_updater_blocks = max(1, int(light_updater_blocks))
         self.fe_part1_blocks = max(2, int(fe_part1_blocks))
+        self.ctx_fusion = bool(ctx_fusion)
         self.edge_encoder = EdgeEncoder(
             channel_scale=channel_scale,
             y_mid_channels=y_mid_channels,
@@ -1369,6 +1442,8 @@ class AsymmetricDCVC(nn.Module):
             refine_blocks=refine_blocks,
             refine_mode=refine_mode,
             unfreeze_cloud=unfreeze_cloud,
+            ctx_fusion=self.ctx_fusion,
+            edge_ctx_channels=self.edge_encoder.ch_d_edge,
         )
         # Dedicated encoder-side DPB (decoupled from cloud_decoder.dpb)
         self.enc_dpb: List[RefFrame] = []
@@ -1392,21 +1467,25 @@ class AsymmetricDCVC(nn.Module):
             self.edge_encoder.init_qp_from_pretrained_dmc(state_dict)
 
     def trainable_parameters(self) -> List[nn.Parameter]:
-        """Return all currently trainable parameters (EdgeEncoder + RefinementNet + optional unfrozen Cloud)."""
+        """Return all currently trainable parameters (EdgeEncoder + RefinementNet + ContextFusion + optional unfrozen Cloud)."""
+        ctx_f = list(self.cloud_decoder.ctx_fusion.parameters()) if self.cloud_decoder.ctx_fusion is not None else []
         params = (
             list(self.edge_encoder.parameters())
             + list(self.cloud_decoder.refinement_net.parameters())
+            + ctx_f
             + self.cloud_decoder.unfrozen_cloud_parameters()
         )
         return [p for p in params if p.requires_grad]
 
     def trainable_param_groups(self, edge_lr: float, cloud_lr: float) -> List[Dict]:
         """Return optimizer parameter groups with differential LR for unfrozen CloudDecoder."""
+        ctx_f = list(self.cloud_decoder.ctx_fusion.parameters()) if self.cloud_decoder.ctx_fusion is not None else []
         edge_and_ref = [
             p
             for p in (
                 list(self.edge_encoder.parameters())
                 + list(self.cloud_decoder.refinement_net.parameters())
+                + ctx_f
             )
             if p.requires_grad
         ]
@@ -1434,20 +1513,25 @@ class AsymmetricDCVC(nn.Module):
                 "light_dpb": self.light_dpb,
                 "light_updater_blocks": self.light_updater_blocks,
                 "fe_part1_blocks": self.fe_part1_blocks,
+                "ctx_fusion": self.ctx_fusion,
             },
         }
+        if self.cloud_decoder.ctx_fusion is not None:
+            payload["ctx_fusion"] = self.cloud_decoder.ctx_fusion.state_dict()
         if self.cloud_decoder.unfreeze_cloud:
             payload["cloud_decoder_unfrozen"] = self.cloud_decoder.get_unfrozen_cloud_state_dict()
         return payload
 
     def load_student_state_dict(self, student_ckpt: Dict[str, Dict[str, torch.Tensor]]) -> None:
-        """Load trained student weights (`edge_encoder` + `refinement_net` + optional cloud)."""
+        """Load trained student weights (`edge_encoder` + `refinement_net` + optional ctx_fusion & cloud)."""
         if "edge_encoder" in student_ckpt:
             self.edge_encoder.load_state_dict(student_ckpt["edge_encoder"], strict=True)
         if "refinement_net" in student_ckpt:
             self.cloud_decoder.refinement_net.load_state_dict(
                 student_ckpt["refinement_net"], strict=True
             )
+        if "ctx_fusion" in student_ckpt and self.cloud_decoder.ctx_fusion is not None:
+            self.cloud_decoder.ctx_fusion.load_state_dict(student_ckpt["ctx_fusion"], strict=True)
         if "cloud_decoder_unfrozen" in student_ckpt:
             self.cloud_decoder.load_unfrozen_cloud_state_dict(student_ckpt["cloud_decoder_unfrozen"])
         self.cloud_decoder.set_cloud_unfreeze(self.cloud_decoder.unfreeze_cloud)
@@ -1573,11 +1657,13 @@ class AsymmetricDCVC(nn.Module):
             l_ref_frame_in = replicate_pad(l_ref_frame_in, pad_b, pad_r)
 
         ctx_t_light = None
+        ctx_t_cloud = None
+        ctx_edge = None
         light_next_feature = None
 
         with torch_ops_context():
             if self.light_dpb:
-                # v.3 True Asymmetric Decoupling: Edge extracts BOTH ctx_edge and ctx_t_light
+                # v.3+ True Asymmetric Decoupling: Edge extracts BOTH ctx_edge and ctx_t_light
                 with torch.amp.autocast(device_type=x.device.type, enabled=False):
                     ctx_edge, ctx_t_light = self.edge_encoder.extract_light_context(
                         ref_frame=l_ref_frame_in,
@@ -1589,14 +1675,22 @@ class AsymmetricDCVC(nn.Module):
                 q_enc = _select_q_param(self.edge_encoder.q_encoder, qp, B, x_in.device, x_in.dtype)
                 y = self.edge_encoder.encoder(x_in, ctx_edge.to(dtype=x_in.dtype), q_enc)
 
-                # Cloud-side context (completely decoupled from Edge)
-                with torch.no_grad():
-                    ctx, _ = self.cloud_decoder.extract_context(
+                # Cloud-side context (unfrozen when ctx_fusion + unfreeze_cloud enabled in v.3.2+)
+                if self.ctx_fusion and self.cloud_decoder.unfreeze_cloud:
+                    ctx, ctx_t_cloud = self.cloud_decoder.extract_context(
                         ref_frame=ref_frame_in,
                         ref_feature=ref_feature,
                         qp=qp,
-                        dtype=torch.float32,
+                        dtype=x_in.dtype,
                     )
+                else:
+                    with torch.no_grad():
+                        ctx, ctx_t_cloud = self.cloud_decoder.extract_context(
+                            ref_frame=ref_frame_in,
+                            ref_feature=ref_feature,
+                            qp=qp,
+                            dtype=torch.float32,
+                        )
 
                 # Entropy Model strictly in float32 using Edge's ctx_t_light
                 ent_out = self.cloud_decoder.entropy_bottleneck_differentiable(
@@ -1635,12 +1729,13 @@ class AsymmetricDCVC(nn.Module):
                     use_noise=use_noise,
                 )
 
-            # Cloud Decoder + Multi-Frame WCA / Refinement + ReconGeneration
+            # Cloud Decoder + Optional Context Fusion + Multi-Frame WCA / Refinement + ReconGeneration
             x_hat_refined, x_hat_raw, dec_feature = self.cloud_decoder.forward_decode_latent(
                 y_hat=ent_out["y_hat"],
                 ctx=ctx,
                 qp=qp,
                 prev_cloud_feat=prev_cloud_feat,
+                external_ctx_edge=ctx_edge if self.ctx_fusion else None,
             )
 
         if pad_r > 0 or pad_b > 0:
@@ -1661,6 +1756,8 @@ class AsymmetricDCVC(nn.Module):
         }
         if ctx_t_light is not None:
             out_dict["ctx_t_light"] = ctx_t_light
+        if ctx_t_cloud is not None:
+            out_dict["ctx_t_cloud"] = ctx_t_cloud
         if light_next_feature is not None:
             out_dict["light_feature"] = light_next_feature
         return out_dict
@@ -1802,6 +1899,7 @@ class AsymmetricDCVC(nn.Module):
                 sps=sps,
                 qp=qp,
                 external_ctx_t=ctx_t_light,
+                external_ctx_edge=ctx_edge if self.ctx_fusion else None,
             )
             with torch_ops_context():
                 light_next = self.edge_encoder.update_light_state(

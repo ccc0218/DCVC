@@ -150,6 +150,27 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "is_baseline": False,
         "notes": "完整閉環 75.11G (-70.2%, Enc 70.56 FPS / Dec 25.55 FPS, max|Δy_hat|=0.0); 亮度 PSNR-Y BD-Rate 較 v.3 暴降一半 (+97.77%->+48.98%, 贏 x265 veryslow -19.85% / x265 med -27.19% / x264 veryslow -60.28%!); 診斷出兩大瓶頸導致 YUV420 停在 +132.16%: (1) 未跑 seq=16 長序列導致 F8~F31 色度 U/V 漂移暴跌 -10.8 dB; (2) Edge(light_dpb) 與凍結 Cloud(cloud_dpb) 條件狀態分離造成 F2 起 -1.1 dB 斷層",
     },
+    {
+        "version": "Asymmetric_DCVC-RT_v.3.2",
+        "date": "2026-12-11",
+        "status": "Ready (Awaiting GPU Restart)",
+        "base_model": "Asymmetric_DCVC-RT_v.3.1 (stage2_best.pth)",
+        "edge_arch": "沿用 v.3.1 真閉環架構 (EdgeFE 3x + EdgeEnc 96ch + QP LightUpdater 3x，完整閉環 75.11 GMACs，0 額外邊端算力)",
+        "cloud_arch": "新增雲端 CloudContextFusion (融合 Edge ctx_edge 與 Cloud ctx) + 解凍 Cloud FE + WCA-4 + 6x192ch (~421 GMACs)",
+        "freeze_policy": "S2/S3 承續 v.3.1 溫啟動全雲端微調 (含 CloudContextFusion + Cloud FE/adaptor_i/p/q_feature，Edge 1e-4/5e-5, Cloud 1.5e-5/1e-5)",
+        "loss_and_train": "S2: 0.5*YUV+0.5*RGB + λ[35,3800] + 0.2*ctx_t 對齊 (seq=7, 8 Ep); S3: 長序列防色度漂移 (vimeo_32 seq=16, 4 Ep, eff B=8)",
+        "dataset_epochs": "接續 v.3.1 (21 Ep) + Vimeo-90K S2:8 Ep (seq=7) + Vimeo-32 S3:4 Ep (seq=16) = 累計 33 Ep",
+        "train_hours": "Pending",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.3.2/Asymmetric_DCVC-RT_v.3.2_stage3_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.3.2/",
+        "git_ref": "branch: asymmetric-dcvc (v.3.2)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.3.2" / "Asymmetric_DCVC-RT_v.3.2_benchmark_results.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.3.2" / "Asymmetric_DCVC-RT_v.3.2_train_log_stage2.json",
+        "stage3_log": EXP_DIR / "Asymmetric_DCVC-RT_v.3.2" / "Asymmetric_DCVC-RT_v.3.2_train_log_stage3.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "零新增邊端算力 (75.11G <21 TOPS, ~70 FPS)，雲端雙條件融合根除 F2 -1.1 dB 斷層 + vimeo_32 4 Ep 長序列根除 F8~F31 色度漂移，目標 YUV420 全面大贏 x265 veryslow 20%-35%+",
+    },
 ]
 
 ROADMAP_ROWS = [
@@ -309,9 +330,12 @@ def build_workbook() -> None:
         # Auto-compute train hours from logs if present
         s1_log = load_json(entry.get("stage1_log"))
         s2_log = load_json(entry.get("stage2_log"))
-        if s1_log or s2_log:
-            sec = sum(x.get("elapsed_sec", 0.0) for x in (s1_log or [])) + sum(
-                x.get("elapsed_sec", 0.0) for x in (s2_log or [])
+        s3_log = load_json(entry.get("stage3_log"))
+        if s1_log or s2_log or s3_log:
+            sec = (
+                sum(x.get("elapsed_sec", 0.0) for x in (s1_log or []))
+                + sum(x.get("elapsed_sec", 0.0) for x in (s2_log or []))
+                + sum(x.get("elapsed_sec", 0.0) for x in (s3_log or []))
             )
             if sec > 0:
                 train_hr = round(sec / 3600.0, 2)
@@ -471,7 +495,7 @@ def build_workbook() -> None:
     for entry in VERSION_CATALOG:
         if entry["is_baseline"]:
             continue
-        for stg_idx, key in ((1, "stage1_log"), (2, "stage2_log")):
+        for stg_idx, key in ((1, "stage1_log"), (2, "stage2_log"), (3, "stage3_log")):
             logs = load_json(entry.get(key))
             if not logs:
                 continue

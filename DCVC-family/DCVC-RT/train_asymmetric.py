@@ -168,6 +168,17 @@ def parse_args() -> argparse.Namespace:
         help="Optional bitrate regularization weight during Stage 1 KD (v.3.1=0.15 prevents ctx_t_light bpp spike).",
     )
     parser.add_argument(
+        "--ctx_fusion",
+        action="store_true",
+        help="Enable v.3.2 Cloud-side Context Fusion (fuses Edge ctx_edge into Cloud ctx + unfreezes Cloud FE, 0 Edge MACs).",
+    )
+    parser.add_argument(
+        "--ctx_align_weight",
+        type=float,
+        default=0.0,
+        help="Optional Stage 2/3 ctx_t_light -> ctx_t_cloud alignment regularization weight (v.3.2=0.2 prevents F8..F31 chroma drift).",
+    )
+    parser.add_argument(
         "--grad_accum",
         type=int,
         default=1,
@@ -475,6 +486,7 @@ def run_train_step(
     dual_colorspace_loss: bool = False,
     rgb_loss_weight: float = 0.5,
     kd_bpp_weight: float = 0.0,
+    ctx_align_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
@@ -588,6 +600,15 @@ def run_train_step(
                 lambda_max=lambda_max,
             )
             step_loss = bpp + (lam * mse_per_sample).mean()
+            if (
+                ctx_align_weight > 0.0
+                and "ctx_t_light" in s_out
+                and "ctx_t_cloud" in s_out
+            ):
+                step_loss = step_loss + float(ctx_align_weight) * F.mse_loss(
+                    s_out["ctx_t_light"].float(),
+                    s_out["ctx_t_cloud"].detach().float(),
+                )
 
         total_loss = total_loss + frame_weights[t - 1] * step_loss
         metrics["mse_x"] += mse_x.item()
@@ -646,6 +667,7 @@ def build_models(
         light_dpb=args.light_dpb,
         light_updater_blocks=args.light_updater_blocks,
         fe_part1_blocks=args.fe_part1_blocks,
+        ctx_fusion=args.ctx_fusion,
     )
 
     state_dict = None
@@ -732,6 +754,7 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
             dual_colorspace_loss=(args.dual_colorspace_loss and stg >= 2),
             rgb_loss_weight=args.rgb_loss_weight,
             kd_bpp_weight=(args.kd_bpp_weight if stg == 1 else 0.0),
+            ctx_align_weight=(args.ctx_align_weight if stg >= 2 else 0.0),
         )
         loss.backward()
 
@@ -857,6 +880,7 @@ def main() -> None:
                 dual_colorspace_loss=args.dual_colorspace_loss,
                 rgb_loss_weight=args.rgb_loss_weight,
                 kd_bpp_weight=(args.kd_bpp_weight if args.stage == 1 else 0.0),
+                ctx_align_weight=(args.ctx_align_weight if args.stage >= 2 else 0.0),
             )
             (loss / grad_accum).backward()
 
@@ -911,6 +935,7 @@ def main() -> None:
                 "light_dpb": student.light_dpb,
                 "light_updater_blocks": student.light_updater_blocks,
                 "fe_part1_blocks": student.fe_part1_blocks,
+                "ctx_fusion": student.ctx_fusion,
                 "unfreeze_cloud": student.cloud_decoder.unfreeze_cloud,
                 "yuv611_loss": args.yuv611_loss,
                 "dual_colorspace_loss": args.dual_colorspace_loss,

@@ -221,6 +221,13 @@ class _CloudDecoderFullWrapper(nn.Module):
         _ = self.cloud_decoder.y_spatial_prior(torch.cat((y_hat, params), dim=1))
         q_dec = self.cloud_decoder.q_decoder[self.qp : self.qp + 1].to(dtype=y_hat.dtype)
         q_rec = self.cloud_decoder.q_recon[self.qp : self.qp + 1].to(dtype=y_hat.dtype)
+        if getattr(self.cloud_decoder, "ctx_fusion", None) is not None:
+            dummy_ctx_edge = torch.zeros(
+                (ctx.shape[0], self.cloud_decoder.edge_ctx_channels, ctx.shape[2], ctx.shape[3]),
+                device=ctx.device,
+                dtype=ctx.dtype,
+            )
+            ctx = self.cloud_decoder.ctx_fusion(ctx, dummy_ctx_edge)
         feat = self.cloud_decoder.decoder.forward_torch(y_hat, ctx, q_dec)
         ref_mode = getattr(self.cloud_decoder, "refine_mode", "pixel")
         if ref_mode in ("feature", "wca_large"):
