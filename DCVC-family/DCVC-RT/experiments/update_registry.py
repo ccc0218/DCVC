@@ -554,6 +554,41 @@ def build_workbook() -> None:
                 ])
         style_sheet(ws5, header_fill_hex="833C0C")
 
+    # ------------------------------------------------------------------
+    # Sheet 6: Multi_Dataset_96f_Eval (Auto-populated from multi_dataset_eval)
+    # ------------------------------------------------------------------
+    multi_json = load_json(EXP_DIR / "multi_dataset_eval" / "multi_dataset_benchmark_results.json")
+    if multi_json:
+        ws6 = wb.create_sheet("Multi_Dataset_96f_Eval")
+        ws6.append([
+            "對照基準 (Anchor)",
+            "神經編碼模型 (Model)",
+            "UVG (1080p×7)",
+            "HEVC-B (1080p×5)",
+            "HEVC-C (480p×4)",
+            "HEVC-D (240p×4)",
+            "HEVC-E (720p×3)",
+            "5大資料集平均 YUV420 BD-Rate (%)",
+            "5大資料集平均 PSNR-Y BD-Rate (%)",
+            "測試條件",
+        ])
+        ds_sum = multi_json.get("dataset_summary", {})
+        ov_sum = multi_json.get("overall_5dataset_avg", {})
+        ds_order = ["UVG", "HEVC_ClassB", "HEVC_ClassC", "HEVC_ClassD", "HEVC_ClassE"]
+        for anc in ("H.265_x265_medium", "H.264_x264_medium", "Official_DCVC-RT"):
+            for mname in ("Official_DCVC-RT", "Asymmetric_DCVC-RT_v.2.1", "Asymmetric_DCVC-RT_v.3.2"):
+                row_vals = [anc, mname]
+                for d in ds_order:
+                    v = ds_sum.get(d, {}).get(anc, {}).get(mname, {}).get("yuv420_bd_rate")
+                    row_vals.append(round(v, 2) if v is not None else "-")
+                ov_yuv = ov_sum.get(anc, {}).get(mname, {}).get("yuv420_bd_rate")
+                ov_y = ov_sum.get(anc, {}).get(mname, {}).get("psnr_y_bd_rate")
+                row_vals.append(round(ov_yuv, 2) if ov_yuv is not None else "-")
+                row_vals.append(round(ov_y, 2) if ov_y is not None else "-")
+                row_vals.append(multi_json.get("setting", "96f Low-Delay Single-I"))
+                ws6.append(row_vals)
+        style_sheet(ws6, header_fill_hex="4A235A")
+
     OUT_XLSX.parent.mkdir(parents=True, exist_ok=True)
     wb.save(OUT_XLSX)
     print(f"[Registry] Saved master Excel workbook: {OUT_XLSX}")
