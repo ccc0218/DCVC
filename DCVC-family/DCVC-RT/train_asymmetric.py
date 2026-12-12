@@ -209,6 +209,16 @@ def parse_args() -> argparse.Namespace:
         help="Optional Stage 2/3 ctx_t_light -> ctx_t_cloud alignment regularization weight (v.3.2=0.2 prevents F8..F31 chroma drift).",
     )
     parser.add_argument(
+        "--qat_int8",
+        action="store_true",
+        help="Enable v.4 LSQ W8A8 INT8 Quantization-Aware Training on EdgeContextualEncoder (Xavier NX 21 TOPS INT8).",
+    )
+    parser.add_argument(
+        "--det_entropy_grid",
+        action="store_true",
+        help="Enable v.4 Cross-Platform Deterministic INT16/64-Scale Entropy Boundary (DCVC-RT Sec.4.5 + MLVC).",
+    )
+    parser.add_argument(
         "--grad_accum",
         type=int,
         default=1,
@@ -795,6 +805,8 @@ def build_models(
         light_updater_blocks=args.light_updater_blocks,
         fe_part1_blocks=args.fe_part1_blocks,
         ctx_fusion=args.ctx_fusion,
+        qat_int8=args.qat_int8,
+        det_entropy_grid=args.det_entropy_grid,
     )
 
     state_dict = None
@@ -1079,6 +1091,8 @@ def main() -> None:
                 "light_updater_blocks": student.light_updater_blocks,
                 "fe_part1_blocks": student.fe_part1_blocks,
                 "ctx_fusion": student.ctx_fusion,
+                "qat_int8": student.qat_int8,
+                "det_entropy_grid": student.det_entropy_grid,
                 "unfreeze_cloud": student.cloud_decoder.unfreeze_cloud,
                 "yuv611_loss": args.yuv611_loss,
                 "dual_colorspace_loss": args.dual_colorspace_loss,

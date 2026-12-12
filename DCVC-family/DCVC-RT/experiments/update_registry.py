@@ -192,6 +192,27 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "is_baseline": False,
         "notes": "針對 23 序列 96 幀診斷精準修復: DMCI 真實 I-frame + 層級 λ(curr_qp) 關鍵 P 幀銳化 + BVI-DVC/AOM 銳利靜態素材 + use_ada_i 刷新對齊，目標讓 5 大資料集 96 幀全面壓贏 H.264/H.265",
     },
+    {
+        "version": "Asymmetric_DCVC-RT_v.4",
+        "date": "2026-12-13",
+        "status": "Queued (Auto-Starts After v.3.3)",
+        "base_model": "Asymmetric_DCVC-RT_v.3.3 (stage3_best.pth)",
+        "edge_arch": "LSQ W8A8 INT8 QAT (EdgeContextualEncoder 量化感知訓練，直上 Xavier NX 21 TOPS INT8 Tensor Core) + 75.11G 閉環",
+        "cloud_arch": "跨平台確定性邊界 (INT16 K=512 固定點網格 + MLVC 顯式 64 級 Log-Scale 查表) + CloudContextFusion + WCA-4 (418.78G)",
+        "freeze_policy": "承續 v.3.3 進行 INT8 QAT + 跨平台確定性熵邊界聯合微調 (Edge 5e-5/2.5e-5, Cloud 1e-5/8e-6)",
+        "loss_and_train": "S2: 4 Ep (seq=9) + S3: 2 Ep (seq=17) 含 DMCI + 層級 λ + BVI/Vimeo-32 + LSQ STE + Deterministic Boundary",
+        "dataset_epochs": "BVI-DVC(x4) + BVI-AOM(x4) + Vimeo-32(x1) | S2:4 Ep (seq=9) + S3:2 Ep (seq=17)",
+        "train_hours": "Queued",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.4/Asymmetric_DCVC-RT_v.4_stage3_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.4/",
+        "git_ref": "branch: asymmetric-dcvc (v.4)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.4" / "Asymmetric_DCVC-RT_v.4_benchmark_results.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.4" / "Asymmetric_DCVC-RT_v.4_train_log_stage2.json",
+        "stage3_log": EXP_DIR / "Asymmetric_DCVC-RT_v.4" / "Asymmetric_DCVC-RT_v.4_train_log_stage3.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "碩論目標二與三核心版本: 解決 ARM (Xavier NX) vs x86 (RTX 5090) 跨平台浮點誤差崩潰 (max|Δy_hat|=0.0) + INT8 LSQ QAT 釋放 Xavier NX 21 TOPS 算力 + 匯出 TensorRT ONNX",
+    },
 ]
 
 ROADMAP_ROWS = [
@@ -605,7 +626,8 @@ def build_workbook() -> None:
         ov_sum = multi_json.get("overall_5dataset_avg", {})
         ds_order = ["UVG", "HEVC_ClassB", "HEVC_ClassC", "HEVC_ClassD", "HEVC_ClassE"]
         for anc in ("H.265_x265_medium", "H.264_x264_medium", "Official_DCVC-RT"):
-            for mname in ("Official_DCVC-RT", "Asymmetric_DCVC-RT_v.2.1", "Asymmetric_DCVC-RT_v.3.2"):
+            avail_models = list(ov_sum.get(anc, {}).keys())
+            for mname in avail_models:
                 row_vals = [anc, mname]
                 for d in ds_order:
                     v = ds_sum.get(d, {}).get(anc, {}).get(mname, {}).get("yuv420_bd_rate")

@@ -37,6 +37,11 @@ from src.layers.layers import (
     WSiLUChunkAdd,
 )
 from src.models.common_model import CompressionModel
+from src.models.quant_crossplatform import (
+    DeterministicBoundaryQuantizer,
+    LSQConv2d,
+    apply_lsq_int8_qat,
+)
 from src.models.video_model import (
     DMC,
     Decoder,
@@ -869,6 +874,7 @@ class CloudDecoder(CompressionModel):
         self.unfreeze_cloud = False
         self.ctx_fusion_enabled = bool(ctx_fusion)
         self.edge_ctx_channels = int(edge_ctx_channels)
+        self.det_boundary: Optional[DeterministicBoundaryQuantizer] = None
 
         # Exact DCVC-RT pretrained architecture (excluding original `encoder` & `q_encoder`)
         self.feature_adaptor_i = DepthConvBlock(g_ch_src_d, g_ch_d)
@@ -1195,9 +1201,16 @@ class CloudDecoder(CompressionModel):
             bits_z = -torch.log2(z_prob)
 
             # 2. Prior fusion + 2-step checkerboard spatial prior for y
+            if self.det_boundary is not None:
+                ctx_t_f32 = self.det_boundary.quantize_ctx(ctx_t_f32)
             params = self.res_prior_param_decoder(z_hat, ctx_t_f32)
             q_dec, scales, means = params.chunk(3, dim=1)
             q_dec = torch.clamp_min(q_dec, 0.5)
+            if self.det_boundary is not None:
+                q_dec = self.det_boundary.quantize_mean(q_dec)
+                scales = self.det_boundary.quantize_scale(scales)
+                means = self.det_boundary.quantize_mean(means)
+                params = torch.cat((q_dec, scales, means), dim=1)
             q_enc = torch.reciprocal(q_dec)
             y_scaled = y_f32 * q_enc
 
@@ -1214,6 +1227,9 @@ class CloudDecoder(CompressionModel):
             # Step 1 (mask_1) conditioned on y_hat_0
             cat_params = torch.cat((y_hat_0, params), dim=1)
             scales_1_full, means_1_full = self.y_spatial_prior(cat_params).chunk(2, dim=1)
+            if self.det_boundary is not None:
+                scales_1_full = self.det_boundary.quantize_scale(scales_1_full)
+                means_1_full = self.det_boundary.quantize_mean(means_1_full)
             means_1 = means_1_full * mask_1
             scales_1 = scales_1_full * mask_1
             y_res_1 = (y_scaled - means_1) * mask_1
@@ -1324,6 +1340,27 @@ class CloudDecoder(CompressionModel):
             x_hat_refined, _, _ = self.forward_decode_latent(y_hat, ctx, qp)
         return x_hat_refined
 
+    def _snap_params_det(self, params: torch.Tensor) -> torch.Tensor:
+        if self.det_boundary is None:
+            return params
+        q_dec, scales, means = params.chunk(3, dim=1)
+        q_dec = self.det_boundary.quantize_mean(torch.clamp_min(q_dec, 0.5))
+        scales = self.det_boundary.quantize_scale(scales)
+        means = self.det_boundary.quantize_mean(means)
+        return torch.cat((q_dec, scales, means), dim=1)
+
+    def _spatial_prior_callable(self):
+        if self.det_boundary is None:
+            return self.y_spatial_prior
+        det = self.det_boundary
+        sp = self.y_spatial_prior
+
+        def _wrapped(inp: torch.Tensor) -> torch.Tensor:
+            s, m = sp(inp).chunk(2, dim=1)
+            return torch.cat((det.quantize_scale(s), det.quantize_mean(m)), dim=1)
+
+        return _wrapped
+
     @torch.no_grad()
     def decompress(
         self,
@@ -1350,15 +1387,17 @@ class CloudDecoder(CompressionModel):
             feature = self.apply_feature_adaptor().to(dtype=dtype)
             c1, ctx_t_cloud = self.feature_extractor.forward_part1(feature, q_feature)
             ctx_t_ent = external_ctx_t.to(device=device, dtype=dtype) if external_ctx_t is not None else ctx_t_cloud
+            if self.det_boundary is not None:
+                ctx_t_ent = self.det_boundary.quantize_ctx(ctx_t_ent)
 
             z_hat = self.bit_estimator_z.get_z(z_size, device, dtype)
-            params = self.res_prior_param_decoder(z_hat, ctx_t_ent)
+            params = self._snap_params_det(self.res_prior_param_decoder(z_hat, ctx_t_ent))
             infos = self.decompress_prior_2x_part1(params)
 
             ctx = self.feature_extractor.forward_part2(c1)
             if self.ctx_fusion is not None and external_ctx_edge is not None:
                 ctx = self.ctx_fusion(ctx, external_ctx_edge.to(device=device, dtype=dtype))
-            y_hat = self.decompress_prior_2x_part2(params, self.y_spatial_prior, infos)
+            y_hat = self.decompress_prior_2x_part2(params, self._spatial_prior_callable(), infos)
 
             if self.refine_mode == "wca_large":
                 dec_feature = self.decoder(y_hat, ctx, q_decoder)
@@ -1419,6 +1458,8 @@ class AsymmetricDCVC(nn.Module):
         light_updater_blocks: int = 1,
         fe_part1_blocks: int = 2,
         ctx_fusion: bool = False,
+        qat_int8: bool = False,
+        det_entropy_grid: bool = False,
     ):
         super().__init__()
         self.channel_scale = channel_scale
@@ -1430,6 +1471,8 @@ class AsymmetricDCVC(nn.Module):
         self.light_updater_blocks = max(1, int(light_updater_blocks))
         self.fe_part1_blocks = max(2, int(fe_part1_blocks))
         self.ctx_fusion = bool(ctx_fusion)
+        self.qat_int8 = bool(qat_int8)
+        self.det_entropy_grid = bool(det_entropy_grid)
         self.edge_encoder = EdgeEncoder(
             channel_scale=channel_scale,
             y_mid_channels=y_mid_channels,
@@ -1437,6 +1480,9 @@ class AsymmetricDCVC(nn.Module):
             light_updater_blocks=self.light_updater_blocks,
             fe_part1_blocks=self.fe_part1_blocks,
         )
+        if self.qat_int8:
+            # v.4: LSQ W8A8 INT8 QAT on EdgeContextualEncoder for Jetson Xavier NX 21 TOPS INT8
+            apply_lsq_int8_qat(self.edge_encoder.encoder, w_bits=8, a_bits=8)
         self.cloud_decoder = CloudDecoder(
             refine_channels=refine_channels,
             refine_blocks=refine_blocks,
@@ -1445,6 +1491,10 @@ class AsymmetricDCVC(nn.Module):
             ctx_fusion=self.ctx_fusion,
             edge_ctx_channels=self.edge_encoder.ch_d_edge,
         )
+        if self.det_entropy_grid:
+            self.cloud_decoder.det_boundary = DeterministicBoundaryQuantizer(
+                k_ctx=512.0, k_mean=512.0, scale_min=0.05, scale_max=64.0, scale_levels=64
+            )
         # Dedicated encoder-side DPB (decoupled from cloud_decoder.dpb)
         self.enc_dpb: List[RefFrame] = []
         # Decoder-side mirror of Edge's light DPB when light_dpb=True (v.3)
@@ -1514,6 +1564,8 @@ class AsymmetricDCVC(nn.Module):
                 "light_updater_blocks": self.light_updater_blocks,
                 "fe_part1_blocks": self.fe_part1_blocks,
                 "ctx_fusion": self.ctx_fusion,
+                "qat_int8": self.qat_int8,
+                "det_entropy_grid": self.det_entropy_grid,
             },
         }
         if self.cloud_decoder.ctx_fusion is not None:
@@ -1525,7 +1577,25 @@ class AsymmetricDCVC(nn.Module):
     def load_student_state_dict(self, student_ckpt: Dict[str, Dict[str, torch.Tensor]]) -> None:
         """Load trained student weights (`edge_encoder` + `refinement_net` + optional ctx_fusion & cloud)."""
         if "edge_encoder" in student_ckpt:
-            self.edge_encoder.load_state_dict(student_ckpt["edge_encoder"], strict=True)
+            if self.qat_int8:
+                missing, unexpected = self.edge_encoder.load_state_dict(
+                    student_ckpt["edge_encoder"], strict=False
+                )
+                non_qat_missing = [
+                    k for k in missing if (".weight_quant." not in k and ".act_quant." not in k)
+                ]
+                if non_qat_missing or unexpected:
+                    raise RuntimeError(
+                        f"QAT EdgeEncoder ckpt mismatch: missing={non_qat_missing}, unexpected={unexpected}"
+                    )
+                if missing:
+                    # Warm-starting QAT from non-QAT checkpoint (e.g., v.3.3 -> v.4): init weight scales
+                    for m in self.edge_encoder.modules():
+                        if isinstance(m, LSQConv2d):
+                            m.weight_quant.init_from_tensor(m.weight)
+                            m.act_quant.initialized.zero_()
+            else:
+                self.edge_encoder.load_state_dict(student_ckpt["edge_encoder"], strict=True)
         if "refinement_net" in student_ckpt:
             self.cloud_decoder.refinement_net.load_state_dict(
                 student_ckpt["refinement_net"], strict=True
@@ -1807,9 +1877,16 @@ class AsymmetricDCVC(nn.Module):
                 z = self.cloud_decoder.hyper_encoder(hyper_inp)
                 z_hat, z_hat_write = round_and_to_int8(z)
 
-                params = self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t_light)
+                ctx_t_ent = (
+                    self.cloud_decoder.det_boundary.quantize_ctx(ctx_t_light)
+                    if self.cloud_decoder.det_boundary is not None
+                    else ctx_t_light
+                )
+                params = self.cloud_decoder._snap_params_det(
+                    self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t_ent)
+                )
                 y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
-                    y, params, self.cloud_decoder.y_spatial_prior
+                    y, params, self.cloud_decoder._spatial_prior_callable()
                 )
 
                 # Lightweight Edge state update (ZERO heavy CloudDecoder calls!)
