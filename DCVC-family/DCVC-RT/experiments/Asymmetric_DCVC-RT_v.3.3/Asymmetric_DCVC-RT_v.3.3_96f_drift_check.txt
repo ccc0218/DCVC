@@ -1,0 +1,5 @@
+=== v.3.3 96-Frame Key-Sequence Verification (vs x264 med, x265 med, Official DCVC-RT) ===
+  [FourPeople 96f] vs x264: +57.10% | vs x265: +156.22% | vs DCVC-RT: +904.79% | Enc=148.2 FPS | max|dy|=0.0e+00
+  [HoneyBee   96f] vs x264: +62.54% | vs x265: +279.96% | vs DCVC-RT: +1020.58% | Enc=74.8 FPS | max|dy|=0.0e+00
+  [BQTerrace  96f] vs x264: +16.01% | vs x265: +176.13% | vs DCVC-RT: +691.40% | Enc=70.9 FPS | max|dy|=0.0e+00
+  [Kimono     96f] vs x264: -46.28% | vs x265: -15.79% | vs DCVC-RT: +114.12% | Enc=71.5 FPS | max|dy|=0.0e+00
