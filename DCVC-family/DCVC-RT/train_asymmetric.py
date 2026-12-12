@@ -36,7 +36,9 @@ from src.models.asymmetric_dcvc import (
     AsymmetricDCVC,
     set_customized_cuda_inference,
     teacher_encode_latent,
+    torch_ops_context,
 )
+from src.models.image_model import DMCI
 from src.models.video_model import DMC, qp_shift
 from src.utils.common import create_folder, get_state_dict
 from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
@@ -60,6 +62,34 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="./checkpoints/cvpr2025_video.pth.tar",
         help="Path to official pretrained DCVC-RT video checkpoint (DMC).",
+    )
+    parser.add_argument(
+        "--pretrained_i_ckpt",
+        type=str,
+        default="./checkpoints/cvpr2025_image.pth.tar",
+        help="Path to official pretrained DCVC-RT image checkpoint (DMCI) for realistic I-frame training.",
+    )
+    parser.add_argument(
+        "--use_dmci_iframe",
+        action="store_true",
+        help="Compress clip[:,0] with frozen official DMCI at base_qp instead of feeding lossless GT frame (v.3.3).",
+    )
+    parser.add_argument(
+        "--hierarchical_qp",
+        action="store_true",
+        help="Use exact DCVC-RT hierarchical index_map=[0,1,0,2,0,2,0,2] and lambda(curr_qp) (v.3.3).",
+    )
+    parser.add_argument(
+        "--train_refresh_prob",
+        type=float,
+        default=0.0,
+        help="Probability of simulating Cloud use_ada_i refresh at t=9 during seq>=11 training (v.3.3=0.5).",
+    )
+    parser.add_argument(
+        "--static_prob",
+        type=float,
+        default=0.0,
+        help="Probability of static/slow-motion clip augmentation to eliminate static-scene drift (v.3.3=0.15).",
     )
     parser.add_argument(
         "--resume",
@@ -261,30 +291,43 @@ class VideoSequenceDataset(Dataset):
         crop_size: int = 256,
         seq_len: int = 3,
         colorspace: str = "ycbcr",
+        static_prob: float = 0.0,
     ):
         super().__init__()
-        self.root = Path(dataset_dir)
         self.crop_size = crop_size
         self.seq_len = max(2, seq_len)
         self.colorspace = colorspace
+        self.static_prob = float(static_prob)
 
-        if not self.root.exists():
-            raise FileNotFoundError(f"Dataset directory does not exist: {self.root}")
+        # Support comma-separated multi-dataset specs: "dirA:4,dirB:4,dirC:1"
+        self.clips: List[List[Path]] = []
+        for raw_spec in [s.strip() for s in dataset_dir.split(",") if s.strip()]:
+            if ":" in raw_spec and raw_spec.rsplit(":", 1)[1].isdigit():
+                path_str, rep_str = raw_spec.rsplit(":", 1)
+                repeat = max(1, int(rep_str))
+            else:
+                path_str, repeat = raw_spec, 1
+            root = Path(path_str)
+            if not root.exists():
+                raise FileNotFoundError(f"Dataset directory does not exist: {root}")
+            found = self._discover_clips(root)
+            print(f"[Data] Source '{root}': {len(found)} clips x{repeat} = {len(found) * repeat}")
+            for _ in range(repeat):
+                self.clips.extend(found)
 
-        self.clips: List[List[Path]] = self._discover_clips()
         if len(self.clips) == 0:
             raise RuntimeError(
-                f"No valid frame sequences (length >= 2) found under {self.root}. "
-                f"Expected Vimeo-90K (`sequences/.../im1.png..im7.png`) or image folders."
+                f"No valid frame sequences (length >= 2) found under {dataset_dir}. "
+                f"Expected Vimeo-90K/BVI (`sequences/...`) or image folders."
             )
 
-    def _discover_clips(self) -> List[List[Path]]:
+    def _discover_clips(self, root: Path) -> List[List[Path]]:
         clips: List[List[Path]] = []
 
-        # Case 1: Vimeo-90K septuplet/triplet with list file
-        seq_root = self.root / "sequences"
+        # Case 1: Vimeo-90K / BVI septuplet/triplet with list file
+        seq_root = root / "sequences"
         for list_name in ("sep_trainlist.txt", "tri_trainlist.txt"):
-            list_file = self.root / list_name
+            list_file = root / list_name
             if list_file.is_file() and seq_root.is_dir():
                 with open(list_file, "r", encoding="utf-8") as f:
                     for line in f:
@@ -300,7 +343,7 @@ class VideoSequenceDataset(Dataset):
                     return clips
 
         # Case 2: Vimeo-90K sequences/ without list file or generic nested frame folders
-        search_root = seq_root if seq_root.is_dir() else self.root
+        search_root = seq_root if seq_root.is_dir() else root
 
         # Check if search_root itself directly contains a sequence of frames
         direct_imgs = _list_sorted_images(search_root)
@@ -343,7 +386,21 @@ class VideoSequenceDataset(Dataset):
             # Repeat last frame if folder only has 2 frames and seq_len > 2
             chosen = list(frame_paths) + [frame_paths[-1]] * (self.seq_len - n_avail)
 
-        frames = [self._load_rgb_tensor(p) for p in chosen]
+        # Static-camera / slow-motion augmentation (teaches zero-drift on Class E / HoneyBee / BQTerrace)
+        if self.static_prob > 0.0:
+            r_aug = random.random()
+            if r_aug < self.static_prob * 0.5:
+                chosen = [chosen[0]] * self.seq_len
+            elif r_aug < self.static_prob:
+                chosen = [chosen[i // 3] for i in range(self.seq_len)]
+
+        # Cache identical paths to avoid redundant PNG decoding on repeated static frames
+        cache = {}
+        frames = []
+        for p in chosen:
+            if p not in cache:
+                cache[p] = self._load_rgb_tensor(p)
+            frames.append(cache[p])
         clip = torch.stack(frames, dim=0)  # (T, 3, H, W)
 
         _, _, H, W = clip.shape
@@ -447,17 +504,61 @@ def compute_lambda_from_qp(
     lambda_min: float = 85.0,
     lambda_max: float = 7680.0,
     max_qp: int = 63,
+    max_clamp: int = 63,
 ) -> torch.Tensor:
     """DCVC-RT exponential QP-to-lambda schedule for MSE in [0, 1].
 
     lambda(qp) = lambda_min * (lambda_max / lambda_min) ** (qp / 63)
     """
-    qp_clamped = torch.clamp(qp.float(), 0.0, float(max_qp))
+    qp_clamped = torch.clamp(qp.float(), 0.0, float(max_clamp))
     ratio = lambda_max / lambda_min
     return lambda_min * torch.pow(
         torch.tensor(ratio, device=qp.device, dtype=torch.float32),
         qp_clamped / float(max_qp),
     )
+
+
+@torch.no_grad()
+def dmci_reconstruct_batch(
+    i_net: DMCI,
+    x: torch.Tensor,
+    base_qp: torch.Tensor,
+) -> torch.Tensor:
+    """Fast batched frozen official DMCI I-frame reconstruction (pure PyTorch, exact match to inference)."""
+    device = x.device
+    qp_idx = base_qp.clamp(0, i_net.q_scale_enc.shape[0] - 1)
+    with torch_ops_context(), torch.amp.autocast(device_type=device.type, enabled=False):
+        x_f32 = x.float()
+        q_enc = i_net.q_scale_enc[qp_idx].to(device=device, dtype=torch.float32)
+        q_dec = i_net.q_scale_dec[qp_idx].to(device=device, dtype=torch.float32)
+        y = i_net.enc(x_f32, q_enc)
+        y_pad = i_net.pad_for_y(y)
+        z = i_net.hyper_enc(y_pad)
+        z_hat = torch.clamp(torch.round(z), -128.0, 127.0)
+        params = i_net.y_prior_fusion(i_net.hyper_dec(z_hat))
+        _, _, yH, yW = y.shape
+        params = params[:, :, :yH, :yW].contiguous()
+
+        q_enc_y, q_dec_y, scales, means = i_net.separate_prior(params, False)
+        common_params = i_net.y_spatial_prior_reduction(params)
+        B, C, H, W = y.size()
+        mask_0, mask_1, mask_2, mask_3 = i_net.get_mask_4x(B, C, H, W, torch.float32, device)
+        y_s = y * q_enc_y
+        _, _, y_hat_0, _ = i_net.process_with_mask(y_s, scales, means, mask_0)
+        y_hat_so_far = y_hat_0
+        for adaptor, mask in (
+            (i_net.y_spatial_prior_adaptor_1, mask_1),
+            (i_net.y_spatial_prior_adaptor_2, mask_2),
+            (i_net.y_spatial_prior_adaptor_3, mask_3),
+        ):
+            sc, mn = i_net.y_spatial_prior(
+                adaptor(torch.cat((y_hat_so_far, common_params), dim=1))
+            ).chunk(2, 1)
+            _, _, y_hat_k, _ = i_net.process_with_mask(y_s, sc, mn, mask)
+            y_hat_so_far = y_hat_so_far + y_hat_k
+        y_hat = y_hat_so_far * q_dec_y
+        x_hat = i_net.dec(y_hat, q_dec).clamp_(0.0, 1.0)
+    return x_hat
 
 
 def verify_freeze_integrity(model: AsymmetricDCVC) -> None:
@@ -487,6 +588,9 @@ def run_train_step(
     rgb_loss_weight: float = 0.5,
     kd_bpp_weight: float = 0.0,
     ctx_align_weight: float = 0.0,
+    i_net: Optional[DMCI] = None,
+    hierarchical_qp: bool = False,
+    train_refresh_prob: float = 0.0,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
@@ -503,12 +607,23 @@ def run_train_step(
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     metrics = {"loss": 0.0, "kd_y": 0.0, "mse_x": 0.0, "bpp": 0.0, "psnr": 0.0}
 
-    ref_frame: Optional[torch.Tensor] = clip[:, 0]
+    # Realistic DMCI-compressed I-frame when i_net is supplied (v.3.3+)
+    if i_net is not None:
+        init_frame = dmci_reconstruct_batch(i_net, clip[:, 0], base_qp)
+    else:
+        init_frame = clip[:, 0]
+
+    ref_frame: Optional[torch.Tensor] = init_frame
     ref_feature: Optional[torch.Tensor] = None
-    light_ref_frame: Optional[torch.Tensor] = clip[:, 0]
+    light_ref_frame: Optional[torch.Tensor] = init_frame
     light_ref_feature: Optional[torch.Tensor] = None
     prev_cloud_feat: Optional[torch.Tensor] = None
+    prev_x_hat: Optional[torch.Tensor] = init_frame
     num_p_frames = T - 1
+
+    # Official DCVC-RT hierarchical index_map: F1/F9 get +8 QP, F3/F5/F7 get +4 QP
+    index_map = [0, 1, 0, 2, 0, 2, 0, 2]
+    do_mid_refresh = bool(train_refresh_prob > 0.0 and T >= 11 and random.random() < train_refresh_prob)
 
     # Normalized exponential P-frame weights w_t = tau^(t-1) (MobileNVC Sec. 3.3)
     raw_weights = [float(temporal_tau) ** i for i in range(num_p_frames)]
@@ -517,8 +632,16 @@ def run_train_step(
 
     for t in range(1, T):
         x_gt = clip[:, t]
-        shift_val = qp_shift[(t - 1) % len(qp_shift)]
+        if hierarchical_qp:
+            shift_val = qp_shift[index_map[t % 8]]
+        else:
+            shift_val = qp_shift[(t - 1) % len(qp_shift)]
         curr_qp = base_qp + shift_val
+
+        # Simulate periodic Cloud use_ada_i refresh at t=9 (mirrors reset_interval=32 at F33/F65)
+        if do_mid_refresh and t == 9 and prev_x_hat is not None:
+            ref_frame = prev_x_hat.detach().clamp(0.0, 1.0)
+            ref_feature = None
 
         # Ground-truth Teacher latent & ctx_t (Stage 1 only) in float32
         y_teacher = None
@@ -594,10 +717,13 @@ def run_train_step(
             metrics["kd_y"] += kd_y.item()
         else:
             # Stage 2 / Stage 3: End-to-End Rate-Distortion Fine-Tuning
+            qp_for_lam = curr_qp if hierarchical_qp else base_qp
             lam = compute_lambda_from_qp(
-                base_qp,
+                qp_for_lam,
                 lambda_min=lambda_min,
                 lambda_max=lambda_max,
+                max_qp=63,
+                max_clamp=71 if hierarchical_qp else 63,
             )
             step_loss = bpp + (lam * mse_per_sample).mean()
             if (
@@ -620,6 +746,7 @@ def run_train_step(
         ref_frame = None
         ref_feature = s_out["feature"].detach().float()
         prev_cloud_feat = s_out["refined_feature"].detach().float()
+        prev_x_hat = x_hat.detach().float()
 
         # Advance Edge Light DPB (keep 2-step unrolled grad so EdgeLightStateUpdater gets rich R-D/KD grads)
         if "light_feature" in s_out:
@@ -813,11 +940,24 @@ def main() -> None:
     create_folder(args.save_dir, print_if_create=True)
     student, teacher = build_models(args, device)
 
+    i_net = None
+    if getattr(args, "use_dmci_iframe", False):
+        if args.pretrained_i_ckpt and os.path.isfile(args.pretrained_i_ckpt):
+            print(f"[Init] Loading frozen official DMCI I-frame model: {args.pretrained_i_ckpt}")
+            i_net = DMCI()
+            i_net.load_state_dict(get_state_dict(args.pretrained_i_ckpt), strict=True)
+            i_net = i_net.to(device).eval()
+            for p in i_net.parameters():
+                p.requires_grad_(False)
+        else:
+            raise FileNotFoundError(f"DMCI checkpoint not found: {args.pretrained_i_ckpt}")
+
     dataset = VideoSequenceDataset(
         dataset_dir=args.dataset_dir,
         crop_size=args.crop_size,
         seq_len=args.seq_len,
         colorspace=args.colorspace,
+        static_prob=args.static_prob,
     )
     if args.use_thread_loader:
         dataloader = ThreadedBatchLoader(
@@ -881,6 +1021,9 @@ def main() -> None:
                 rgb_loss_weight=args.rgb_loss_weight,
                 kd_bpp_weight=(args.kd_bpp_weight if args.stage == 1 else 0.0),
                 ctx_align_weight=(args.ctx_align_weight if args.stage >= 2 else 0.0),
+                i_net=i_net,
+                hierarchical_qp=args.hierarchical_qp,
+                train_refresh_prob=(args.train_refresh_prob if args.stage >= 2 else 0.0),
             )
             (loss / grad_accum).backward()
 
