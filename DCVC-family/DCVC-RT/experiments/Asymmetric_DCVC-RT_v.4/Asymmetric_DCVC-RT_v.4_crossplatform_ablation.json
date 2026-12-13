@@ -1,0 +1,55 @@
+{
+  "sequence": "Kimono_1920x1080 (32f, QP=32)",
+  "ablation": {
+    "v3.3_fp16_same_platform_no_drift": {
+      "qp": 32,
+      "drift_eps": 0.0,
+      "bpp": 0.028619188850308643,
+      "psnr_db": 37.760527204706406,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v3.3_fp16_unprotected_cross_platform_5e-4": {
+      "qp": 32,
+      "drift_eps": 0.0005,
+      "bpp": 0.028616536458333335,
+      "psnr_db": 24.411631858651123,
+      "max_y_hat_abs_diff": 281.9629211425781,
+      "mismatched_frames": 31,
+      "total_p_frames": 31
+    },
+    "v3.3_naive_int8_ptq_no_qat": {
+      "qp": 32,
+      "drift_eps": 0.0,
+      "bpp": 0.04598898051697531,
+      "psnr_db": 35.25804413029377,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v4_int8_lsq_qat_det_boundary_no_drift": {
+      "qp": 32,
+      "drift_eps": 0.0,
+      "bpp": 0.029758511766975308,
+      "psnr_db": 37.84742617811044,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v4_int8_lsq_qat_det_boundary_cross_platform_5e-4": {
+      "qp": 32,
+      "drift_eps": 0.0005,
+      "bpp": 0.02981300636574074,
+      "psnr_db": 22.64467992780631,
+      "max_y_hat_abs_diff": 239.23890686035156,
+      "mismatched_frames": 31,
+      "total_p_frames": 31
+    }
+  },
+  "jetson_xavier_nx_onnx": {
+    "path": "exports/Asymmetric_DCVC-RT_v.4/edge_contextual_encoder_v4_int8qat_1080p.onnx",
+    "size_mb": 1.863,
+    "trtexec_cmd": "trtexec --onnx=edge_contextual_encoder_v4_int8qat_1080p.onnx --int8 --fp16 --workspace=2048 --saveEngine=edge_enc_v4_int8.engine"
+  }
+}
