@@ -227,3 +227,70 @@ class DeterministicBoundaryQuantizer(nn.Module):
         )
         out = torch.exp(self.log_s_min + idx * self.log_step)
         return out.to(dtype=orig_dtype)
+
+
+class PureInt16Conv2d(nn.Conv2d):
+    """True Pure-Integer INT16xINT16->INT32 Fixed-Point Conv2d (DCVC-RT CVPR 2025 Sec. 4.5).
+
+    Every input activation and weight is quantized to exact signed INT16 (`[-32767, 32767]`,
+    `K_w = 512`, `K_a = 512`), accumulated with zero rounding error (exact integer arithmetic
+    where max dot-product < 5e12 << 2^53), and rescaled via exact integer floor division.
+    Bit-identical across ARMv8 NEON (Jetson Xavier NX), x86 AVX2, and NVIDIA CUDA GPUs.
+    """
+
+    def __init__(self, conv: nn.Conv2d, k_w: int = 512, k_a: int = 512):
+        super().__init__(
+            in_channels=conv.in_channels,
+            out_channels=conv.out_channels,
+            kernel_size=conv.kernel_size,
+            stride=conv.stride,
+            padding=conv.padding,
+            dilation=conv.dilation,
+            groups=conv.groups,
+            bias=(conv.bias is not None),
+            padding_mode=conv.padding_mode,
+        )
+        self.k_w = int(k_w)
+        self.k_a = int(k_a)
+        with torch.no_grad():
+            self.weight.copy_(conv.weight)
+            if conv.bias is not None and self.bias is not None:
+                self.bias.copy_(conv.bias)
+            w_int = torch.clamp(torch.round(conv.weight.detach().double() * self.k_w), -32767.0, 32767.0).to(torch.int16)
+            self.register_buffer("w_int", w_int)
+            if conv.bias is not None:
+                b_int = torch.round(conv.bias.detach().double() * float(self.k_w * self.k_a)).to(torch.int64)
+                self.register_buffer("b_int", b_int)
+            else:
+                self.b_int = None
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_int = torch.clamp(torch.round(x.double() * self.k_a), -32767.0, 32767.0)
+        acc = F.conv2d(
+            x_int,
+            self.w_int.to(device=x.device, dtype=torch.float64),
+            self.b_int.to(device=x.device, dtype=torch.float64) if self.b_int is not None else None,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+        )
+        out_int = torch.clamp(torch.floor((acc + (self.k_w // 2)) / float(self.k_w)), -32767.0, 32767.0)
+        return (out_int / float(self.k_a)).to(dtype=orig_dtype)
+
+
+def convert_module_to_pure_int16(module: nn.Module, k_w: int = 512, k_a: int = 512) -> int:
+    """Recursively convert all Conv2d layers in an entropy-critical module to `PureInt16Conv2d`."""
+    converted = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, PureInt16Conv2d):
+            continue
+        if isinstance(child, nn.Conv2d):
+            setattr(module, name, PureInt16Conv2d(child, k_w=k_w, k_a=k_a))
+            converted += 1
+        else:
+            converted += convert_module_to_pure_int16(child, k_w=k_w, k_a=k_a)
+    return converted
+

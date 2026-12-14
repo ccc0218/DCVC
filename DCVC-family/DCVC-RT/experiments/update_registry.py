@@ -213,6 +213,28 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "is_baseline": False,
         "notes": "碩論目標二與三核心版本: 解決 ARM (Xavier NX) vs x86 (RTX 5090) 跨平台浮點誤差崩潰 (max|Δy_hat|=0.0) + INT8 LSQ QAT 釋放 Xavier NX 21 TOPS 算力 + 匯出 TensorRT ONNX",
     },
+    {
+        "version": "Asymmetric_DCVC-RT_v.5",
+        "date": "2026-12-14",
+        "status": "In Progress",
+        "base_model": "DCVC-RT (cvpr2025_video.pth.tar)",
+        "edge_arch": "看齊 DCVC-RT 架構: 保留官方預訓練滿血 256ch DepthConvBlock Encoder (59.85G, WSiLUChunkAdd) + 精簡 128ch EdgeFE(2+2) + 2層 QP LightUpdater + LSQ W8A8 INT8 QAT (~95G 完整閉環 << 21 TOPS INT8)",
+        "cloud_arch": "真純整數 INT16->INT32 確定性熵引擎 (DCVC-RT Sec.4.5, 0/31 跨平台崩潰) + CloudContextFusion + 解凍 Cloud FE + WCA-4 + 6x192ch (418.78G)",
+        "freeze_policy": "S1: Multi-Point Context KD (y+ctx_t+ctx_edge_up+0.1*bpp); S2: 全雲端+DMCI+層級λ+BVI聯合微調; S3: seq=17+刷新+LSQ INT8 QAT",
+        "loss_and_train": "S1: Context+Latent KD (5 Ep); S2: DMCI+層級λ(curr_qp)+0.5YUV+0.5RGB+0.2ctx_align (6 Ep, seq=9); S3: 2-GOP+刷新+INT8 QAT (3 Ep, seq=17)",
+        "dataset_epochs": "Vimeo-90K (S1:5Ep) + BVI-DVC(x4)/BVI-AOM(x4)/Vimeo-32(x1) (S2:6Ep seq=9 + S3:3Ep seq=17)",
+        "train_hours": "Running",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.5/Asymmetric_DCVC-RT_v.5_stage3_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.5/",
+        "git_ref": "branch: asymmetric-dcvc (v.5)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.5" / "Asymmetric_DCVC-RT_v.5_benchmark_results.json",
+        "stage1_log": EXP_DIR / "Asymmetric_DCVC-RT_v.5" / "Asymmetric_DCVC-RT_v.5_train_log_stage1.json",
+        "stage2_log": EXP_DIR / "Asymmetric_DCVC-RT_v.5" / "Asymmetric_DCVC-RT_v.5_train_log_stage2.json",
+        "stage3_log": EXP_DIR / "Asymmetric_DCVC-RT_v.5" / "Asymmetric_DCVC-RT_v.5_train_log_stage3.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "頂會級終極架構: 繼承官方 256ch WSiLUChunkAdd 預訓練 Encoder (<6 TOPS INT8@30fps << 21 TOPS) 拚 5 集 96f 全面擊敗 H.265 + 真純整數 INT16->INT32 跨平台熵引擎根除 ARM↔x86 崩潰",
+    },
 ]
 
 ROADMAP_ROWS = [

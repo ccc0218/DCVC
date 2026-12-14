@@ -107,48 +107,47 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
     但靜態/高頻片 (Class E, HoneyBee, BQTerrace) 因訓練未用真實 DMCI I-frame、錯用 lambda(base_qp) 且缺 BVI-DVC/AOM 而於 96 幀漂移。
 
 ================================================================================
-[執行中] Asymmetric_DCVC-RT_v.3.3 (96 幀泛化強化版：真實 DMCI + 層級 λ + BVI-DVC/AOM 混合訓練)
+[已完工] Asymmetric_DCVC-RT_v.3.3 (96 幀泛化強化版：真實 DMCI + 層級 λ + BVI-DVC/AOM 混合訓練)
 ================================================================================
-■ 目標：邊端維持 75.11 GMACs (<21 TOPS, ~71 FPS, 0 額外算力)，根除 96 幀靜態/高頻畫質衰減，
-  讓 5 大標準測試集 (UVG + HEVC Class B/C/D/E, 23 序列, 96 幀) 全面壓贏 H.264 與 H.265。
-■ 四大精準修復：
-  1. 凍結官方 DMCI 即時壓縮訓練 I-frame (--use_dmci_iframe)，讓模型學會於 P1 幀主動銳化壓縮 I-frame。
-  2. 對齊官方層級 index_map=[0,1,0,2,0,2,0,2] 並以 lambda(curr_qp) 驅動 (+8/+4 QP 關鍵 P 幀補強參考)。
-  3. 於 seq=17 訓練中以 50% 機率於 t=9 模擬雲端 use_ada_i 刷新，根除 F33/F65 重置邊界倒扣。
-  4. 納入伺服器現有銳利高解析素材 BVI-DVC(x4) + BVI-AOM(x4) + Vimeo-32(x1) + 15% 靜態/慢動作增強。
+■ 實測結果 (全 5 大資料集 23 序列 96 幀 + Kimono 32 幀，邊端維持 75.11 GMACs / 71.5 FPS)：
+  - Kimono 32 幀 YUV420 BD-Rate：+88.21% vs DCVC-RT（超越 v.3.2 的 +90.81%）
+  - 23 序列 96 幀泛化大幅躍進：
+    * vs x264 medium：YUV420 +0.22%（PSNR-Y -1.61%，4/5 資料集贏過 x264！）
+    * vs x265 medium：YUV420 +62.14%（較 v.3.2 的 +110.09% 暴降 -47.95%，亦超越半非對稱 v.2.1 的 +93.18%）
+  - 證明真實 DMCI I-frame + 官方層級 λ(curr_qp) + use_ada_i 刷新 + BVI-DVC/AOM 混合訓練為 96 幀泛化關鍵。
 
 ================================================================================
-[系統部署章節] Asymmetric_DCVC-RT_v.4 (操作複雜度優化 + 跨平台核心解法 + Jetson Xavier NX 實機部署)
+[已完工] Asymmetric_DCVC-RT_v.4 (LSQ W8A8 INT8 QAT + 跨平台確定性邊界初版 + ONNX 導出)
 ================================================================================
-■ 對應參考論文：
-  - MLVC [7] (核心跨平台路線：顯式 Scale (σ) 索引傳輸 + LTR 長期參考回復機制，不犧牲 FP16/INT8 Tensor Core 速度)
-  - DCVC-RT [1] Sec. 3 (操作複雜度 P_size / P_num) & Sec. 4.5 (INT16 確定性整數化 K1=512, K2=8192)
-  - MobileNVC [2] Sec. 3.4 Tab. 4 (LSQ QAT 主幹 INT8 + Latent INT16/亞整數步長)
-  - DCVC-UF [3] Sec. 3.4 Fig. 4c (單步 Scale 簡化熵模型 SEM)
-  - Calibration Bitstream [8] & Effortless Cross-Platform [6] (跨平台替代解法實驗對照組)
-■ 核心改良與跨平台實機驗證（直擊碩論目標一、二、三）：
-  1. [跨平台不一致問題三路線整合與對照（論文核心章節）]
-     - 主方案 A（MLVC 顯式 Scale 索引傳輸 + LTR 刷新）：
-       將熵模型 Scale 參數 (σ) 改為透過 Hyperprior 顯式傳輸索引，讓 ARM (Xavier NX) 與 x86 (RTX 5090)
-       直接共享完全一致之機率分佈表，無須強制全網路 INT16 即可保留 Tensor Core FP16/INT8 高速推論；
-       搭配週期性 LTR (Long-Term Reference) 回復機制抑制長序列浮點誤差累積。
-     - 主方案 B（混合精度 LSQ QAT + INT16 確定性熵邊界）：
-       Edge 主幹採 LSQ INT8 QAT 榨乾 Xavier NX 21 TOPS INT8 算力，進入熵編碼邊界改以 INT16 確定性算術
-       (K1=512, K2=8192) 執行，作為與方案 A 的「速度 vs BD-Rate vs 零誤差」嚴格消融對照。
-     - 對照討論組：與「無保護 FP16 跨平台崩潰」、「輔助校準位元流 [8]」、「Codebook 查表 [6]」
-       進行跨硬體穩定性與壓縮率權衡分析。
-  2. [硬體感知操作複雜度最佳化]
-     - 針對 Jetson Xavier NX TensorRT 實測調整 Edge 淺層寬通道 vs DWConv 結構 + 單步熵模型 SEM，
-       降低 Kernel Launch 與 ARM CPU rANS 次數。
-  3. [真實異質端雲系統上機實測]
-     - Edge (NVIDIA Jetson Xavier NX eNVP-JNX-IV-V00008, 8GB, ARM TensorRT) 即時壓縮 -> `.bin` 傳輸 ->
-       Cloud (mmlab RTX 5090, x86 CUDA) 擴容解碼還原；實測 FPS、延遲 (ms)、功耗 (W)、記憶體與 `max|Δy_hat|=0.0`。
+■ 實測結果 (Edge 75.11 GMACs / 4.51 TOPS INT8@30fps, 導出 Xavier NX INT8 ONNX 1.86 MB)：
+  - 20 層 LSQ W8A8 INT8 QAT 成功救回 +2.59 dB 與 -35.3% bpp（對比未 QAT 之 Naive INT8 PTQ：35.26 -> 37.85 dB @QP32）
+  - 23 序列 96 幀：vs x264 medium +4.89% / vs x265 medium +73.90%（INT8 量化僅微損 ~+4.7% BD-Rate）
+■ 診斷瓶頸與對齊 DCVC-RT 專案之根因突破：
+  1. v.1-v.4 採 0.5x DSC 窄通道 (128/96ch) 從零訓練，導致 96 幀壓縮率天花板卡在 x265 +62%；
+     但實測官方 DCVC-RT 完整 256ch Encoder 其實僅 59.85 GMACs（瓶頸在 121.9G FE + 70.5G 隱藏 Decoder）！
+  2. v.4 的浮點網格量化 round((ctx+noise)*512) 在跨平台 ±5e-4 浮點漂移下仍有 51% 邊界翻轉導致解碼崩潰 (31/31 err)。
 
 ================================================================================
-[產碩場域加值] Asymmetric_DCVC-RT_v.5 (安控情境自適應早退邊端編碼器 - 選配進階)
+[執行中] Asymmetric_DCVC-RT_v.5 (DCVC-RT 級架構大躍進：保留完整預訓練 256ch 編碼主幹 + 真純整數 INT16 跨平台零誤差引擎)
 ================================================================================
-■ 對應產碩實習場域：慧友電子 (EverFocus) 安控攝影機長時間背景靜止特性。
-■ 改良內容：
-  - 於 `EdgeEncoder` 前端加入超輕量幀差閘控 (< 0.1 GMACs)：靜止/低動態幀自動走 2-Block 早退路徑，
-    高動態幀開啟完整 6-Block 路徑，在 Xavier NX 上達成同等畫質下額外降低 30%-45% 平均功耗與推論延遲。
+■ 目標：在邊端完整閉環嚴格 < 21 TOPS (99.15 GMACs / 5.95 TOPS@30fps) 前提下，同時實現：
+  (1) 23 序列 96 幀壓縮率逼近/挑戰 H.265 (x265) 並大幅領先 H.264 (x264)；
+  (2) 數學嚴格保證跨 ARM (Xavier NX) 與 x86 (RTX 5090) 異質浮點漂移 (±2e-3) 下 0/31 錯幀、max|Δy_hat| = 0.0。
+■ 三大核心突破：
+  1. [預訓練 256ch WSiLUChunkAdd 邊端主幹]：完整保留微軟官方預訓練 256ch Encoder (59.85 GMACs, 2.06M)，
+     搭配緊湊 128ch EdgeFE (2+2 blocks) + 2-blk QP LightStateUpdater + 1x1 ctx_up，
+     邊端完整閉環 99.15 GMACs (較 DCVC-RT 252.3G 暴減 -60.7%，Xavier NX 僅耗 5.95 TOPS << 21 TOPS)。
+  2. [多點上下文蒸餾 + 3 階段完整長序列 QAT 訓練]：
+     - S1 (5 Ep, seq=3): 多點蒸餾 (y + ctx_t + ctx_edge_up + 0.1*bpp)
+     - S2 (6 Ep, seq=9): 真實 DMCI I-frame + 官方層級 λ(curr_qp) + BVI-DVC(x4)/BVI-AOM(x4)/Vimeo-32(x1)
+     - S3 (3 Ep, seq=17): 2-GOP 長序列 + 雲端刷新 + 28 層 LSQ W8A8 INT8 QAT
+  3. [真純整數 INT16->INT32 跨平台熵引擎 (`PureInt16Conv2d`, K_w=512, K_a=512)]：
+     ARM GPU 僅跑 EdgeContextualEncoder + hyper_encoder (輸出整數化位元流 z_hat, y_q)，
+     所有熵模型與輕量時域狀態迴路改採純整數捲積從位元流精確輸入運算，完全免疫跨硬體 FP16/INT8 漂移。
+
+================================================================================
+[後續實機部署與加值] Jetson Xavier NX (eNVP-JNX-IV-V00008) TensorRT 上機實測 & 安控自適應早退
+================================================================================
+■ 實體硬體異質端雲驗證：Xavier NX (ARM TensorRT INT8 + Pure-INT16 熵引擎) -> .bin -> RTX 5090 雲端解碼還原。
+■ 產碩安控加值（慧友電子攝影機靜止背景特性）：前端超輕量幀差閘控早退路徑，進一步降低邊端功耗與延遲。
 ================================================================================

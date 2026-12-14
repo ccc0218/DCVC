@@ -349,8 +349,13 @@ def run_complexity_profile(
     x = torch.randn((1, 3, h_pad, w_pad), device=device, dtype=torch.float32)
     ref_frame = torch.randn((1, 3, h_pad, w_pad), device=device, dtype=torch.float32)
     ctx_orig = torch.randn((1, g_ch_d, h_pad // 8, w_pad // 8), device=device, dtype=torch.float32)
+    ctx_edge_ch = (
+        g_ch_d
+        if getattr(student_f32.edge_encoder, "pretrained_edge_enc", False)
+        else student_f32.edge_encoder.ch_d_edge
+    )
     ctx_edge = torch.randn(
-        (1, student_f32.edge_encoder.ch_d_edge, h_pad // 8, w_pad // 8),
+        (1, ctx_edge_ch, h_pad // 8, w_pad // 8),
         device=device,
         dtype=torch.float32,
     )

@@ -840,13 +840,16 @@ def main() -> None:
         light_dpb = arch_cfg.get("light_dpb", cfg.get("light_dpb", False))
         light_upd_blk = arch_cfg.get("light_updater_blocks", cfg.get("light_updater_blocks", 1))
         fe_p1_blk = arch_cfg.get("fe_part1_blocks", cfg.get("fe_part1_blocks", 2))
+        fe_p2_blk = arch_cfg.get("fe_part2_blocks", cfg.get("fe_part2_blocks", 4))
+        pretrained_ee = arch_cfg.get("pretrained_edge_enc", cfg.get("pretrained_edge_enc", False))
         ctx_fusion = arch_cfg.get("ctx_fusion", cfg.get("ctx_fusion", False))
         qat_int8 = arch_cfg.get("qat_int8", cfg.get("qat_int8", False))
         det_ent = arch_cfg.get("det_entropy_grid", cfg.get("det_entropy_grid", False))
         print(
             f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
             f"refine={ref_mode}({ref_ch}ch x{ref_blk}), light_dpb={light_dpb} "
-            f"(upd={light_upd_blk}, fe1={fe_p1_blk}), ctx_fusion={ctx_fusion}, "
+            f"(upd={light_upd_blk}, fe1={fe_p1_blk}, fe2={fe_p2_blk}), "
+            f"pretrained_ee={pretrained_ee}, ctx_fusion={ctx_fusion}, "
             f"qat_int8={qat_int8}, det_entropy_grid={det_ent}"
         )
         student = AsymmetricDCVC(
@@ -858,6 +861,8 @@ def main() -> None:
             light_dpb=light_dpb,
             light_updater_blocks=light_upd_blk,
             fe_part1_blocks=fe_p1_blk,
+            fe_part2_blocks=fe_p2_blk,
+            pretrained_edge_enc=pretrained_ee,
             ctx_fusion=ctx_fusion,
             qat_int8=qat_int8,
             det_entropy_grid=det_ent,

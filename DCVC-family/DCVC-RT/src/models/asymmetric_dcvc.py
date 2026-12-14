@@ -45,6 +45,7 @@ from src.models.quant_crossplatform import (
 from src.models.video_model import (
     DMC,
     Decoder,
+    Encoder,
     FeatureExtractor,
     HyperDecoder,
     HyperEncoder,
@@ -218,18 +219,16 @@ class LightweightDepthConvBlock(nn.Module):
 class EdgeFeatureExtractor(nn.Module):
     """0.5x channel-pruned mirror of DCVC-RT `FeatureExtractor` (256 -> 128)."""
 
-    def __init__(self, ch_d: int = g_ch_d // 2, part1_blocks: int = 2):
+    def __init__(self, ch_d: int = g_ch_d // 2, part1_blocks: int = 2, part2_blocks: int = 4):
         super().__init__()
         self.ch_d = ch_d
         self.part1_blocks = max(2, int(part1_blocks))
+        self.part2_blocks = max(1, int(part2_blocks))
         self.conv1 = nn.Sequential(
             *[LightweightDepthConvBlock(ch_d, ch_d) for _ in range(self.part1_blocks)]
         )
         self.conv2 = nn.Sequential(
-            LightweightDepthConvBlock(ch_d, ch_d),
-            LightweightDepthConvBlock(ch_d, ch_d),
-            LightweightDepthConvBlock(ch_d, ch_d),
-            LightweightDepthConvBlock(ch_d, ch_d),
+            *[LightweightDepthConvBlock(ch_d, ch_d) for _ in range(self.part2_blocks)]
         )
 
     def forward(self, x: torch.Tensor, quant: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -363,6 +362,8 @@ class EdgeEncoder(nn.Module):
         light_dpb: bool = False,
         light_updater_blocks: int = 1,
         fe_part1_blocks: int = 2,
+        fe_part2_blocks: int = 4,
+        pretrained_edge_enc: bool = False,
     ):
         super().__init__()
         ch_d_edge = max(16, int(round(g_ch_d * channel_scale)))
@@ -372,28 +373,40 @@ class EdgeEncoder(nn.Module):
             else max(16, int(round(g_ch_y * channel_scale)))
         )
         self.ch_d_edge = ch_d_edge
-        self.ch_y_mid = ch_y_mid
+        self.ch_y_mid = g_ch_y if pretrained_edge_enc else ch_y_mid
         self.ch_y_out = g_ch_y
         self.light_dpb = bool(light_dpb)
         self.light_updater_blocks = max(1, int(light_updater_blocks))
         self.fe_part1_blocks = max(2, int(fe_part1_blocks))
+        self.fe_part2_blocks = max(1, int(fe_part2_blocks))
+        self.pretrained_edge_enc = bool(pretrained_edge_enc)
         self.num_qp = CompressionModel.get_qp_num() + extra_qp
 
         self.feature_adaptor_i = LightweightDepthConvBlock(g_ch_src_d, ch_d_edge)
-        # v.3/v.3.1 light_dpb consumes Edge's own 128-ch light state; v.1/v.2 consume Cloud's 256-ch feature
+        # v.3+ light_dpb consumes Edge's own 128-ch light state; v.1/v.2 consume Cloud's 256-ch feature
         in_p_ch = ch_d_edge if self.light_dpb else g_ch_d
         self.feature_adaptor_p = nn.Conv2d(in_p_ch, ch_d_edge, kernel_size=1)
         self.feature_extractor = EdgeFeatureExtractor(
-            ch_d=ch_d_edge, part1_blocks=self.fe_part1_blocks
-        )
-        self.encoder = EdgeContextualEncoder(
-            ch_src=g_ch_src_d,
             ch_d=ch_d_edge,
-            ch_y_mid=ch_y_mid,
-            ch_y_out=g_ch_y,
+            part1_blocks=self.fe_part1_blocks,
+            part2_blocks=self.fe_part2_blocks,
         )
 
-        self.q_encoder = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
+        if self.pretrained_edge_enc:
+            # v.5: Full pretrained DCVC-RT 256-ch Encoder (only 59.85 GMACs!) + 1x1 ctx lift (1.07G)
+            self.encoder = Encoder()
+            self.ctx_up: Optional[nn.Module] = nn.Conv2d(ch_d_edge, g_ch_d, kernel_size=1)
+            self.q_encoder = nn.Parameter(torch.ones((self.num_qp, g_ch_d, 1, 1)))
+        else:
+            self.encoder = EdgeContextualEncoder(
+                ch_src=g_ch_src_d,
+                ch_d=ch_d_edge,
+                ch_y_mid=ch_y_mid,
+                ch_y_out=g_ch_y,
+            )
+            self.ctx_up = None
+            self.q_encoder = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
+
         self.q_feature = nn.Parameter(torch.ones((self.num_qp, ch_d_edge, 1, 1)))
 
         if self.light_dpb:
@@ -461,8 +474,30 @@ class EdgeEncoder(nn.Module):
 
     @torch.no_grad()
     def init_qp_from_pretrained_dmc(self, dmc_state_dict: Dict[str, torch.Tensor]) -> None:
-        """Warm-start QP scaling curves from pretrained DCVC-RT `DMC` state dict."""
-        if "q_encoder" in dmc_state_dict:
+        """Warm-start QP scaling curves (and full 256-ch DMC.encoder in v.5) from pretrained DCVC-RT."""
+        if self.pretrained_edge_enc:
+            enc_sd = {
+                k[len("encoder.") :]: v
+                for k, v in dmc_state_dict.items()
+                if k.startswith("encoder.")
+            }
+            if enc_sd:
+                incompat = self.encoder.load_state_dict(enc_sd, strict=False)
+                bad_missing = [
+                    k for k in incompat.missing_keys
+                    if ".weight_quant." not in k and ".act_quant." not in k
+                ]
+                if bad_missing or incompat.unexpected_keys:
+                    raise RuntimeError(
+                        f"Unexpected state_dict mismatch loading pretrained encoder: "
+                        f"missing={bad_missing}, unexpected={incompat.unexpected_keys}"
+                    )
+                for m in self.encoder.modules():
+                    if isinstance(m, LSQConv2d):
+                        m.weight_quant.init_from_tensor(m.weight)
+            if "q_encoder" in dmc_state_dict:
+                self.q_encoder.data.copy_(dmc_state_dict["q_encoder"].to(self.q_encoder.dtype))
+        elif "q_encoder" in dmc_state_dict:
             src_q = dmc_state_dict["q_encoder"].float()
             # Average adjacent channel pairs when halving 256 -> 128
             if src_q.shape[1] == self.ch_d_edge * 2:
@@ -521,6 +556,8 @@ class EdgeEncoder(nn.Module):
             feat = self.feature_adaptor_i(F.pixel_unshuffle(ref_frame.to(dtype=x.dtype), 8))
 
         ctx = self.feature_extractor(feat, q_feat)
+        if self.ctx_up is not None:
+            ctx = self.ctx_up(ctx)
         y = self.encoder(x, ctx, q_enc)
         return y
 
@@ -1457,6 +1494,8 @@ class AsymmetricDCVC(nn.Module):
         light_dpb: bool = False,
         light_updater_blocks: int = 1,
         fe_part1_blocks: int = 2,
+        fe_part2_blocks: int = 4,
+        pretrained_edge_enc: bool = False,
         ctx_fusion: bool = False,
         qat_int8: bool = False,
         det_entropy_grid: bool = False,
@@ -1470,6 +1509,8 @@ class AsymmetricDCVC(nn.Module):
         self.light_dpb = bool(light_dpb)
         self.light_updater_blocks = max(1, int(light_updater_blocks))
         self.fe_part1_blocks = max(2, int(fe_part1_blocks))
+        self.fe_part2_blocks = max(1, int(fe_part2_blocks))
+        self.pretrained_edge_enc = bool(pretrained_edge_enc)
         self.ctx_fusion = bool(ctx_fusion)
         self.qat_int8 = bool(qat_int8)
         self.det_entropy_grid = bool(det_entropy_grid)
@@ -1479,6 +1520,8 @@ class AsymmetricDCVC(nn.Module):
             light_dpb=self.light_dpb,
             light_updater_blocks=self.light_updater_blocks,
             fe_part1_blocks=self.fe_part1_blocks,
+            fe_part2_blocks=self.fe_part2_blocks,
+            pretrained_edge_enc=self.pretrained_edge_enc,
         )
         if self.qat_int8:
             # v.4: LSQ W8A8 INT8 QAT on EdgeContextualEncoder for Jetson Xavier NX 21 TOPS INT8
@@ -1563,6 +1606,8 @@ class AsymmetricDCVC(nn.Module):
                 "light_dpb": self.light_dpb,
                 "light_updater_blocks": self.light_updater_blocks,
                 "fe_part1_blocks": self.fe_part1_blocks,
+                "fe_part2_blocks": self.fe_part2_blocks,
+                "pretrained_edge_enc": self.pretrained_edge_enc,
                 "ctx_fusion": self.ctx_fusion,
                 "qat_int8": self.qat_int8,
                 "det_entropy_grid": self.det_entropy_grid,
@@ -1729,6 +1774,7 @@ class AsymmetricDCVC(nn.Module):
         ctx_t_light = None
         ctx_t_cloud = None
         ctx_edge = None
+        ctx_edge_up = None
         light_next_feature = None
 
         with torch_ops_context():
@@ -1743,7 +1789,11 @@ class AsymmetricDCVC(nn.Module):
                     )
                 B = x_in.shape[0]
                 q_enc = _select_q_param(self.edge_encoder.q_encoder, qp, B, x_in.device, x_in.dtype)
-                y = self.edge_encoder.encoder(x_in, ctx_edge.to(dtype=x_in.dtype), q_enc)
+                if self.edge_encoder.ctx_up is not None:
+                    ctx_edge_up = self.edge_encoder.ctx_up(ctx_edge.to(dtype=x_in.dtype))
+                    y = self.edge_encoder.encoder(x_in, ctx_edge_up, q_enc)
+                else:
+                    y = self.edge_encoder.encoder(x_in, ctx_edge.to(dtype=x_in.dtype), q_enc)
 
                 # Cloud-side context (unfrozen when ctx_fusion + unfreeze_cloud enabled in v.3.2+)
                 if self.ctx_fusion and self.cloud_decoder.unfreeze_cloud:
@@ -1828,6 +1878,8 @@ class AsymmetricDCVC(nn.Module):
             out_dict["ctx_t_light"] = ctx_t_light
         if ctx_t_cloud is not None:
             out_dict["ctx_t_cloud"] = ctx_t_cloud
+        if ctx_edge_up is not None:
+            out_dict["ctx_edge_up"] = ctx_edge_up
         if light_next_feature is not None:
             out_dict["light_feature"] = light_next_feature
         return out_dict
@@ -1865,10 +1917,15 @@ class AsymmetricDCVC(nn.Module):
                 if next(self.edge_encoder.encoder.parameters()).dtype != enc_dtype:
                     self.edge_encoder.encoder.to(dtype=enc_dtype)
                     self.edge_encoder.q_encoder.data = self.edge_encoder.q_encoder.data.to(dtype=enc_dtype)
+                if self.edge_encoder.ctx_up is not None and next(self.edge_encoder.ctx_up.parameters()).dtype != enc_dtype:
+                    self.edge_encoder.ctx_up.to(dtype=enc_dtype)
 
                 q_enc = _select_q_param(self.edge_encoder.q_encoder, qp, x.shape[0], device, enc_dtype)
+                ctx_for_enc = ctx_edge.to(dtype=enc_dtype)
+                if self.edge_encoder.ctx_up is not None:
+                    ctx_for_enc = self.edge_encoder.ctx_up(ctx_for_enc)
                 y_raw = self.edge_encoder.encoder(
-                    x.to(dtype=enc_dtype), ctx_edge.to(dtype=enc_dtype), q_enc
+                    x.to(dtype=enc_dtype), ctx_for_enc, q_enc
                 )
                 y = y_raw.to(dtype=torch.float32)
 

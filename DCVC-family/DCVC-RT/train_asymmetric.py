@@ -181,6 +181,17 @@ def parse_args() -> argparse.Namespace:
         help="Number of DSC blocks in EdgeFeatureExtractor.conv1 feeding ctx_t_light (v.3=2, v.3.1=3).",
     )
     parser.add_argument(
+        "--fe_part2_blocks",
+        type=int,
+        default=4,
+        help="Number of DSC blocks in EdgeFeatureExtractor.conv2 feeding ctx_edge (v.3=4, v.5=2).",
+    )
+    parser.add_argument(
+        "--pretrained_edge_enc",
+        action="store_true",
+        help="v.5: Keep full pretrained 256-ch DCVC-RT Encoder (59.85G) on Edge + 128->256 ctx_up.",
+    )
+    parser.add_argument(
         "--dual_colorspace_loss",
         action="store_true",
         help="Use combined distortion loss: (1-w)*MSE(YCbCr) + w*MSE(RGB).",
@@ -655,6 +666,7 @@ def run_train_step(
 
         # Ground-truth Teacher latent & ctx_t (Stage 1 only) in float32
         y_teacher = None
+        ctx_teacher = None
         ctx_t_teacher = None
         if stage == 1:
             assert teacher is not None
@@ -666,6 +678,7 @@ def run_train_step(
                 qp=curr_qp,
             )
             y_teacher = t_out["y_teacher"]
+            ctx_teacher = t_out["ctx"]
             ctx_t_teacher = t_out["ctx_t"]
 
         # Student forward: backbone in bf16 autocast, entropy model strictly in float32
@@ -722,6 +735,9 @@ def run_train_step(
             if "ctx_t_light" in s_out and ctx_t_teacher is not None:
                 kd_ctx = F.mse_loss(s_out["ctx_t_light"].float(), ctx_t_teacher.float())
                 step_loss = step_loss + 1.0 * kd_ctx
+            if "ctx_edge_up" in s_out and ctx_teacher is not None:
+                kd_ctx_up = F.mse_loss(s_out["ctx_edge_up"].float(), ctx_teacher.float())
+                step_loss = step_loss + 1.0 * kd_ctx_up
             if kd_bpp_weight > 0.0:
                 step_loss = step_loss + float(kd_bpp_weight) * bpp
             metrics["kd_y"] += kd_y.item()
@@ -804,6 +820,8 @@ def build_models(
         light_dpb=args.light_dpb,
         light_updater_blocks=args.light_updater_blocks,
         fe_part1_blocks=args.fe_part1_blocks,
+        fe_part2_blocks=args.fe_part2_blocks,
+        pretrained_edge_enc=args.pretrained_edge_enc,
         ctx_fusion=args.ctx_fusion,
         qat_int8=args.qat_int8,
         det_entropy_grid=args.det_entropy_grid,
@@ -1090,6 +1108,8 @@ def main() -> None:
                 "light_dpb": student.light_dpb,
                 "light_updater_blocks": student.light_updater_blocks,
                 "fe_part1_blocks": student.fe_part1_blocks,
+                "fe_part2_blocks": student.fe_part2_blocks,
+                "pretrained_edge_enc": student.pretrained_edge_enc,
                 "ctx_fusion": student.ctx_fusion,
                 "qat_int8": student.qat_int8,
                 "det_entropy_grid": student.det_entropy_grid,
