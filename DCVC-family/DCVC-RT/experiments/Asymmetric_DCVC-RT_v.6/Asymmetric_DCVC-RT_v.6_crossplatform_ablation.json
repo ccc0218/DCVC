@@ -1,0 +1,52 @@
+{
+  "version": "Asymmetric_DCVC-RT_v.6",
+  "sequence": "Kimono_1920x1080 (32f, QP=32)",
+  "int16_converted_conv_layers": 112,
+  "ablation": {
+    "v6_fp32_entropy_same_platform": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.028214940200617284,
+      "psnr_db": 38.032860340742786,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v6_fp32_entropy_unprotected_drift_5e-4": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0005,
+      "bpp": 0.028260633680555557,
+      "psnr_db": 24.536140357238768,
+      "max_y_hat_abs_diff": 157.8528594970703,
+      "mismatched_frames": 31,
+      "total_p_frames": 31
+    },
+    "v6_pure_int16_entropy_same_platform": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.11508234471450618,
+      "psnr_db": 36.72055197898145,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v6_pure_int16_entropy_with_arm_edge_gpu_drift_2e-3": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.002,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.11516396604938271,
+      "psnr_db": 36.71529723095847,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    }
+  },
+  "jetson_xavier_nx_onnx": {
+    "path": "exports/Asymmetric_DCVC-RT_v.6/edge_contextual_encoder_v6_int8qat_1080p.onnx",
+    "size_mb": 8.011,
+    "trtexec_cmd": "trtexec --onnx=edge_contextual_encoder_v6_int8qat_1080p.onnx --int8 --fp16 --workspace=2048 --saveEngine=edge_enc_v6_int8.engine"
+  }
+}
