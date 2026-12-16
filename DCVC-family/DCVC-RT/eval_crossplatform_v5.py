@@ -185,9 +185,9 @@ def run_v5_crossplatform_test(
     }
 
 
-def export_jetson_onnx_v5(model: AsymmetricDCVC, out_dir: Path) -> str:
+def export_jetson_onnx_v5(model: AsymmetricDCVC, out_dir: Path, tag: str = "v5") -> str:
     out_dir.mkdir(parents=True, exist_ok=True)
-    onnx_path = out_dir / "edge_contextual_encoder_v5_int8qat_1080p.onnx"
+    onnx_path = out_dir / f"edge_contextual_encoder_{tag}_int8qat_1080p.onnx"
 
     class _EdgeEncExportV5(torch.nn.Module):
         def __init__(self, edge_enc):
@@ -219,9 +219,11 @@ def export_jetson_onnx_v5(model: AsymmetricDCVC, out_dir: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--v5_ckpt", type=str, required=True)
+    parser.add_argument("--version_name", type=str, default="Asymmetric_DCVC-RT_v.5")
     parser.add_argument("--out_dir", type=str, default="./experiments/Asymmetric_DCVC-RT_v.5")
     parser.add_argument("--export_dir", type=str, default="./exports/Asymmetric_DCVC-RT_v.5")
     args = parser.parse_args()
+    ver_tag = args.version_name.split("_")[-1].replace(".", "")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     set_customized_cuda_inference(False)
@@ -243,31 +245,32 @@ def main() -> None:
     res_int16_clean = run_v5_crossplatform_test(m_int16, i_net, frames_t, raw_refs, 1920, 1080, qp=32, edge_gpu_drift_eps=0.0, entropy_fp_drift_eps=0.0)
     res_int16_arm_drift = run_v5_crossplatform_test(m_int16, i_net, frames_t, raw_refs, 1920, 1080, qp=32, edge_gpu_drift_eps=2e-3, entropy_fp_drift_eps=0.0)
 
-    onnx_path = export_jetson_onnx_v5(m_fp, Path(args.export_dir))
+    onnx_path = export_jetson_onnx_v5(m_fp, Path(args.export_dir), tag=ver_tag)
     onnx_mb = os.path.getsize(onnx_path) / (1024 * 1024)
 
     report = {
+        "version": args.version_name,
         "sequence": "Kimono_1920x1080 (32f, QP=32)",
         "int16_converted_conv_layers": n_conv,
         "ablation": {
-            "v5_fp32_entropy_same_platform": res_fp_clean,
-            "v5_fp32_entropy_unprotected_drift_5e-4": res_fp_unprot,
-            "v5_pure_int16_entropy_same_platform": res_int16_clean,
-            "v5_pure_int16_entropy_with_arm_edge_gpu_drift_2e-3": res_int16_arm_drift,
+            f"{ver_tag}_fp32_entropy_same_platform": res_fp_clean,
+            f"{ver_tag}_fp32_entropy_unprotected_drift_5e-4": res_fp_unprot,
+            f"{ver_tag}_pure_int16_entropy_same_platform": res_int16_clean,
+            f"{ver_tag}_pure_int16_entropy_with_arm_edge_gpu_drift_2e-3": res_int16_arm_drift,
         },
         "jetson_xavier_nx_onnx": {
             "path": onnx_path,
             "size_mb": round(onnx_mb, 3),
-            "trtexec_cmd": f"trtexec --onnx={os.path.basename(onnx_path)} --int8 --fp16 --workspace=2048 --saveEngine=edge_enc_v5_int8.engine",
+            "trtexec_cmd": f"trtexec --onnx={os.path.basename(onnx_path)} --int8 --fp16 --workspace=2048 --saveEngine=edge_enc_{ver_tag}_int8.engine",
         },
     }
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    with open(out_dir / "Asymmetric_DCVC-RT_v.5_crossplatform_ablation.json", "w", encoding="utf-8") as f:
+    with open(out_dir / f"{args.version_name}_crossplatform_ablation.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
-    print(f"\n=== v.5 Pure-Integer INT16 Cross-Platform Verification ({n_conv} Conv layers in INT16->INT32) ===")
+    print(f"\n=== {args.version_name} Pure-Integer INT16 Cross-Platform Verification ({n_conv} Conv layers in INT16->INT32) ===")
     print(f"{'Configuration':52s} | {'bpp':>8s} | {'PSNR(dB)':>8s} | {'max|dy|':>9s} | {'ErrFrames':>9s}")
     print("-" * 96)
     for k, v in report["ablation"].items():

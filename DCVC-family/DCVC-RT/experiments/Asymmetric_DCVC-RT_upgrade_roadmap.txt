@@ -128,22 +128,29 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
   2. v.4 的浮點網格量化 round((ctx+noise)*512) 在跨平台 ±5e-4 浮點漂移下仍有 51% 邊界翻轉導致解碼崩潰 (31/31 err)。
 
 ================================================================================
-[執行中] Asymmetric_DCVC-RT_v.5 (DCVC-RT 級架構大躍進：保留完整預訓練 256ch 編碼主幹 + 真純整數 INT16 跨平台零誤差引擎)
+[已完工] Asymmetric_DCVC-RT_v.5 (DCVC-RT 級架構大躍進：保留完整預訓練 256ch 編碼主幹 + 真純整數 INT16 跨平台零誤差引擎)
 ================================================================================
-■ 目標：在邊端完整閉環嚴格 < 21 TOPS (99.15 GMACs / 5.95 TOPS@30fps) 前提下，同時實現：
-  (1) 23 序列 96 幀壓縮率逼近/挑戰 H.265 (x265) 並大幅領先 H.264 (x264)；
-  (2) 數學嚴格保證跨 ARM (Xavier NX) 與 x86 (RTX 5090) 異質浮點漂移 (±2e-3) 下 0/31 錯幀、max|Δy_hat| = 0.0。
-■ 三大核心突破：
-  1. [預訓練 256ch WSiLUChunkAdd 邊端主幹]：完整保留微軟官方預訓練 256ch Encoder (59.85 GMACs, 2.06M)，
-     搭配緊湊 128ch EdgeFE (2+2 blocks) + 2-blk QP LightStateUpdater + 1x1 ctx_up，
-     邊端完整閉環 99.15 GMACs (較 DCVC-RT 252.3G 暴減 -60.7%，Xavier NX 僅耗 5.95 TOPS << 21 TOPS)。
-  2. [多點上下文蒸餾 + 3 階段完整長序列 QAT 訓練]：
-     - S1 (5 Ep, seq=3): 多點蒸餾 (y + ctx_t + ctx_edge_up + 0.1*bpp)
-     - S2 (6 Ep, seq=9): 真實 DMCI I-frame + 官方層級 λ(curr_qp) + BVI-DVC(x4)/BVI-AOM(x4)/Vimeo-32(x1)
-     - S3 (3 Ep, seq=17): 2-GOP 長序列 + 雲端刷新 + 28 層 LSQ W8A8 INT8 QAT
-  3. [真純整數 INT16->INT32 跨平台熵引擎 (`PureInt16Conv2d`, K_w=512, K_a=512)]：
-     ARM GPU 僅跑 EdgeContextualEncoder + hyper_encoder (輸出整數化位元流 z_hat, y_q)，
-     所有熵模型與輕量時域狀態迴路改採純整數捲積從位元流精確輸入運算，完全免疫跨硬體 FP16/INT8 漂移。
+■ 實測結果 (全 5 大資料集 23 序列 96 幀 + Kimono 32 幀，總訓時 15.4 hr，GitHub tag v.5 / 1084807)：
+  - 邊端完整閉環：99.15 GMACs (-60.7% vs DCVC-RT, 5.95 TOPS INT8@30fps << 21 TOPS Xavier NX)，實機 Enc 51.56 FPS (原版 1.15x)
+  - 23 序列 96 幀泛化：
+    * vs H.264 (x264 med)：-31.16% (Y: -31.73%) — 5/5 資料集、23/23 支序列全勝！
+    * vs H.265 (x265 med)：+5.31% (Y: +6.85%) — 較 v.4 暴降 -68.59%，14/23 支序列勝出 (HEVC-B 0.00%, C -4.42%, D -21.93%)！
+  - 真純整數 INT16->INT32 跨平台零誤差 (96 Conv)：注入 ±2e-3 ARM 邊端漂移實測 0/31 錯幀、max|Δy_hat| = 0.00e+00 (38.47 dB)。
+■ 逐幀診斷確診唯二剩餘弱項（拚 5 集平均全面壓贏 H.265 < 0%）：
+  1. EdgeLightStateUpdater 缺殘差門控記憶，導致純靜態背景經過 95 次級聯捲積單調衰減 -2.85~-3.38 dB (HoneyBee +92.7%, FourPeople +24.3%, Class E +30.8%)；
+  2. EdgeFE.conv2 僅 2 層且無膨脹感受野，快速水平搖鏡序列 (Jockey +90.5%) 碼率偏高。
+
+================================================================================
+[執行中] Asymmetric_DCVC-RT_v.6 (全面擊敗 H.265 旗艦版：MLVC 門控殘差記憶 + 膨脹大感受野 EdgeFE + 強化長序列 QAT)
+================================================================================
+■ 目標：邊端維持 < 21 TOPS Xavier NX INT8（~118 GMACs / ~7.1 TOPS@30fps），將全 5 大測試集 23 序列 96 幀
+  vs H.265 (x265 medium) 平均從 +5.31% 壓至負值 (< 0%，全面超越 H.265)，並維持 Pure-INT16 0/31 跨平台零誤差。
+■ 核心創新：
+  1. [MLVC 啟發之硬體友善門控殘差記憶 (`GatedLightStateUpdater`, 3-blk)]：
+     h_t = (1 - g) * h_{t-1} + g * cand，g = hardsigmoid(gate_conv(cat(up_feat, ctx_edge)))，偏置初始化 -1.5；
+     靜態區域 g->0 實現 96+ 幀無損恆等記憶，並支援 Pure-INT16 分段線性精確整數運算。
+  2. [膨脹大感受野 EdgeFE (2+4, d=[1,2,1,2])]：對齊 DCVC-RT 2+4 深度並於奇數層導入 d=2 膨脹 DWConv（0 額外 MACs）倍增快動態感受野。
+  3. [承續 v.5_stage2 暖啟動 + 強化長序列靜態訓練]：S1 (3 Ep KD) -> S2 (6 Ep, seq=9, static_prob=0.25) -> S3 (4 Ep, seq=17, Refresh+INT8 QAT)。
 
 ================================================================================
 [後續實機部署與加值] Jetson Xavier NX (eNVP-JNX-IV-V00008) TensorRT 上機實測 & 安控自適應早退

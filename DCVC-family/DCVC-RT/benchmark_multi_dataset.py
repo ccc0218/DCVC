@@ -211,6 +211,8 @@ def load_asymmetric_model(ckpt_path: str, dmc_sd: Dict[str, torch.Tensor], devic
         fe_part1_blocks=arch.get("fe_part1_blocks", cfg.get("fe_part1_blocks", 2)),
         fe_part2_blocks=arch.get("fe_part2_blocks", cfg.get("fe_part2_blocks", 4)),
         pretrained_edge_enc=arch.get("pretrained_edge_enc", cfg.get("pretrained_edge_enc", False)),
+        gated_light_dpb=arch.get("gated_light_dpb", cfg.get("gated_light_dpb", False)),
+        dilated_edge_fe=arch.get("dilated_edge_fe", cfg.get("dilated_edge_fe", False)),
         ctx_fusion=arch.get("ctx_fusion", cfg.get("ctx_fusion", False)),
         qat_int8=arch.get("qat_int8", cfg.get("qat_int8", False)),
         det_entropy_grid=arch.get("det_entropy_grid", cfg.get("det_entropy_grid", False)),

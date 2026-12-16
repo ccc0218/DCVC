@@ -192,6 +192,21 @@ def parse_args() -> argparse.Namespace:
         help="v.5: Keep full pretrained 256-ch DCVC-RT Encoder (59.85G) on Edge + 128->256 ctx_up.",
     )
     parser.add_argument(
+        "--gated_light_dpb",
+        action="store_true",
+        help="v.6: MLVC-inspired hardware-friendly hard-sigmoid gated residual memory in EdgeLightStateUpdater.",
+    )
+    parser.add_argument(
+        "--dilated_edge_fe",
+        action="store_true",
+        help="v.6: Alternating d=2 dilated 3x3 depthwise conv in EdgeFE.conv2 (0 extra MACs, wider motion RF).",
+    )
+    parser.add_argument(
+        "--warm_start_partial",
+        action="store_true",
+        help="Allow partial state_dict warm-start from prior version checkpoint (e.g. v.5 -> v.6).",
+    )
+    parser.add_argument(
         "--dual_colorspace_loss",
         action="store_true",
         help="Use combined distortion loss: (1-w)*MSE(YCbCr) + w*MSE(RGB).",
@@ -822,6 +837,8 @@ def build_models(
         fe_part1_blocks=args.fe_part1_blocks,
         fe_part2_blocks=args.fe_part2_blocks,
         pretrained_edge_enc=args.pretrained_edge_enc,
+        gated_light_dpb=args.gated_light_dpb,
+        dilated_edge_fe=args.dilated_edge_fe,
         ctx_fusion=args.ctx_fusion,
         qat_int8=args.qat_int8,
         det_entropy_grid=args.det_entropy_grid,
@@ -839,12 +856,12 @@ def build_models(
         )
 
     if args.resume:
-        print(f"[Init] Loading student checkpoint from: {args.resume}")
+        print(f"[Init] Loading student checkpoint from: {args.resume} (partial={args.warm_start_partial})")
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         if "student" in ckpt:
-            student.load_student_state_dict(ckpt["student"])
+            student.load_student_state_dict(ckpt["student"], allow_partial=args.warm_start_partial)
         else:
-            student.load_student_state_dict(ckpt)
+            student.load_student_state_dict(ckpt, allow_partial=args.warm_start_partial)
 
     student = student.to(device)
     student.cloud_decoder.set_cloud_unfreeze(unfreeze_now)

@@ -842,13 +842,15 @@ def main() -> None:
         fe_p1_blk = arch_cfg.get("fe_part1_blocks", cfg.get("fe_part1_blocks", 2))
         fe_p2_blk = arch_cfg.get("fe_part2_blocks", cfg.get("fe_part2_blocks", 4))
         pretrained_ee = arch_cfg.get("pretrained_edge_enc", cfg.get("pretrained_edge_enc", False))
+        gated_dpb = arch_cfg.get("gated_light_dpb", cfg.get("gated_light_dpb", False))
+        dilated_fe = arch_cfg.get("dilated_edge_fe", cfg.get("dilated_edge_fe", False))
         ctx_fusion = arch_cfg.get("ctx_fusion", cfg.get("ctx_fusion", False))
         qat_int8 = arch_cfg.get("qat_int8", cfg.get("qat_int8", False))
         det_ent = arch_cfg.get("det_entropy_grid", cfg.get("det_entropy_grid", False))
         print(
             f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
             f"refine={ref_mode}({ref_ch}ch x{ref_blk}), light_dpb={light_dpb} "
-            f"(upd={light_upd_blk}, fe1={fe_p1_blk}, fe2={fe_p2_blk}), "
+            f"(upd={light_upd_blk}, fe1={fe_p1_blk}, fe2={fe_p2_blk}, gated={gated_dpb}, dilated={dilated_fe}), "
             f"pretrained_ee={pretrained_ee}, ctx_fusion={ctx_fusion}, "
             f"qat_int8={qat_int8}, det_entropy_grid={det_ent}"
         )
@@ -863,6 +865,8 @@ def main() -> None:
             fe_part1_blocks=fe_p1_blk,
             fe_part2_blocks=fe_p2_blk,
             pretrained_edge_enc=pretrained_ee,
+            gated_light_dpb=gated_dpb,
+            dilated_edge_fe=dilated_fe,
             ctx_fusion=ctx_fusion,
             qat_int8=qat_int8,
             det_entropy_grid=det_ent,
