@@ -154,7 +154,10 @@ Asymmetric DCVC-RT 專案分階段模型升級路線圖 (Upgrade Roadmap - Rev.2
 ■ 目標：完全維持 v.5 最優邊端架構（99.15G / 5.95 TOPS << 21 TOPS, 51.6 FPS, 無損 Pure-INT16 0/31 錯幀），
   承續 v.5_stage3_best 接續 3 Ep 超長序列 3-GOP (seq=25) + 4-Step Unrolled BPTT + 0.65*YUV(4:1:1)+0.35*RGB 精煉，
   把 5 大測試集 23 序列 96 幀 vs H.265 (x265 med) 從 +5.31% 壓向負值 (< 0%，全面超越 H.265)！
-■ 同步產出 Jetson Xavier NX (eNVP-JNX-IV-V00008) 實體部署套件 (deploy_jetson/)。
+■ 跨平台最終定案（對齊簡報六大路線評估）：
+  - 主方案 = 路線 2（局部共享路徑 Pure-INT16：熵模型 + Light-DPB, 96 Conv）+ 路線 3（私有主幹異質：邊端 LSQ INT8 QAT / 雲端 FP32）+ 選配路線 6（64 階對數域尺度 LUT）。
+  - 消融對照 = 無保護 FP32 崩潰 (31/31) + 路線 5 CIT 邊界翻轉爆碼量測 + v.6 門控 INT16 動態範圍溢位。
+  - 同步產出 Jetson Xavier NX (eNVP-JNX-IV-V00008) 實體端雲驗證套件 (deploy_jetson/) 與純整數權重包。
 
 ================================================================================
 [後續實機部署與加值] Jetson Xavier NX (eNVP-JNX-IV-V00008) TensorRT 上機實測 & 安控自適應早退
