@@ -250,6 +250,12 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Gradient accumulation steps (allows effective batch_size=8 at half peak VRAM).",
     )
+    parser.add_argument(
+        "--bptt_steps",
+        type=int,
+        default=2,
+        help="Truncated BPTT horizon for Edge light_feature (and Cloud ref_feature when > 2, v.5.1=4).",
+    )
     parser.add_argument("--refine_channels", type=int, default=32, help="RefinementNet hidden channels.")
     parser.add_argument("--refine_blocks", type=int, default=4, help="Number of NAFBlocks in RefinementNet.")
     parser.add_argument(
@@ -627,6 +633,7 @@ def run_train_step(
     i_net: Optional[DMCI] = None,
     hierarchical_qp: bool = False,
     train_refresh_prob: float = 0.0,
+    bptt_steps: int = 2,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
@@ -660,6 +667,7 @@ def run_train_step(
     # Official DCVC-RT hierarchical index_map: F1/F9 get +8 QP, F3/F5/F7 get +4 QP
     index_map = [0, 1, 0, 2, 0, 2, 0, 2]
     do_mid_refresh = bool(train_refresh_prob > 0.0 and T >= 11 and random.random() < train_refresh_prob)
+    refresh_t = random.choice([9, 17]) if (do_mid_refresh and T >= 19) else 9
 
     # Normalized exponential P-frame weights w_t = tau^(t-1) (MobileNVC Sec. 3.3)
     raw_weights = [float(temporal_tau) ** i for i in range(num_p_frames)]
@@ -674,8 +682,8 @@ def run_train_step(
             shift_val = qp_shift[(t - 1) % len(qp_shift)]
         curr_qp = base_qp + shift_val
 
-        # Simulate periodic Cloud use_ada_i refresh at t=9 (mirrors reset_interval=32 at F33/F65)
-        if do_mid_refresh and t == 9 and prev_x_hat is not None:
+        # Simulate periodic Cloud use_ada_i refresh (mirrors reset_interval=32 at F33/F65)
+        if do_mid_refresh and t == refresh_t and prev_x_hat is not None:
             ref_frame = prev_x_hat.detach().clamp(0.0, 1.0)
             ref_feature = None
 
@@ -720,8 +728,17 @@ def run_train_step(
 
         diff_sq = (x_hat - x_gt_f32).pow(2)
         if dual_colorspace_loss:
-            # Combined YUV + RGB MSE loss (prevents chroma starvation while controlling lambda scale)
-            mse_yuv = diff_sq.mean(dim=(1, 2, 3))
+            # Combined YUV (+ optional luma-weighted YUV) + RGB MSE loss
+            if yuv_weights is not None:
+                wy, wu, wv = yuv_weights
+                w_tot = wy + wu + wv
+                mse_yuv = (
+                    wy * diff_sq[:, 0].mean(dim=(1, 2))
+                    + wu * diff_sq[:, 1].mean(dim=(1, 2))
+                    + wv * diff_sq[:, 2].mean(dim=(1, 2))
+                ) / w_tot
+            else:
+                mse_yuv = diff_sq.mean(dim=(1, 2, 3))
             rgb_hat = ycbcr2rgb(x_hat, clamp=False)
             rgb_gt = ycbcr2rgb(x_gt_f32, clamp=False)
             mse_rgb = (rgb_hat - rgb_gt).pow(2).mean(dim=(1, 2, 3))
@@ -784,16 +801,21 @@ def run_train_step(
         metrics["psnr"] += psnr_val
 
         # Advance Cloud DPB via truncated BPTT
+        bptt_k = max(1, int(bptt_steps))
         ref_frame = None
-        ref_feature = s_out["feature"].detach().float()
-        prev_cloud_feat = s_out["refined_feature"].detach().float()
+        if bptt_k > 2 and (t % bptt_k) != 0:
+            ref_feature = s_out["feature"].float()
+            prev_cloud_feat = s_out["refined_feature"].detach().float()
+        else:
+            ref_feature = s_out["feature"].detach().float()
+            prev_cloud_feat = s_out["refined_feature"].detach().float()
         prev_x_hat = x_hat.detach().float()
 
-        # Advance Edge Light DPB (keep 2-step unrolled grad so EdgeLightStateUpdater gets rich R-D/KD grads)
+        # Advance Edge Light DPB (multi-step unrolled grad for EdgeLightStateUpdater)
         if "light_feature" in s_out:
             light_ref_frame = None
             lf = s_out["light_feature"].float()
-            if (t % 2) == 0:
+            if (t % bptt_k) == 0:
                 lf = lf.detach()
             light_ref_feature = lf
         else:
@@ -1071,6 +1093,7 @@ def main() -> None:
                 i_net=i_net,
                 hierarchical_qp=args.hierarchical_qp,
                 train_refresh_prob=(args.train_refresh_prob if args.stage >= 2 else 0.0),
+                bptt_steps=args.bptt_steps,
             )
             (loss / grad_accum).backward()
 
