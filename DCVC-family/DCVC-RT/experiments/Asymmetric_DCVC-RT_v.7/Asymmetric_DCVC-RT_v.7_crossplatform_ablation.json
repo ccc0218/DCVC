@@ -1,0 +1,79 @@
+{
+  "version": "Asymmetric_DCVC-RT_v.7",
+  "architecture_decision": "Route 2 (Localized Shared Pure-INT16: Entropy+LightDPB) + Route 3 (Private Edge INT8 QAT / Cloud FP32) + Route 6 (Log-Domain Scale LUT)",
+  "sequence": "Kimono_1920x1080 (32f, QP=32)",
+  "int16_converted_conv_layers": 96,
+  "ablation": {
+    "v7_fp32_entropy_same_platform": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.03906394675925926,
+      "psnr_db": 39.33980029430097,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v7_fp32_entropy_unprotected_drift_5e-4": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0005,
+      "bpp": 0.039014756944444444,
+      "psnr_db": 23.9464191703065,
+      "max_y_hat_abs_diff": 196.4268035888672,
+      "mismatched_frames": 31,
+      "total_p_frames": 31
+    },
+    "v7_pure_int16_entropy_same_platform": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.0,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.06802083333333334,
+      "psnr_db": 39.23139976147124,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v7_pure_int16_entropy_with_arm_edge_gpu_drift_2e-3": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.002,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.06799467110339506,
+      "psnr_db": 39.224829896158674,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    },
+    "v7_pure_int16_plus_log_scale_lut_arm_drift_2e-3": {
+      "qp": 32,
+      "edge_gpu_drift_eps": 0.002,
+      "entropy_fp_drift_eps": 0.0,
+      "bpp": 0.06879774305555555,
+      "psnr_db": 39.245499992668,
+      "max_y_hat_abs_diff": 0.0,
+      "mismatched_frames": 0,
+      "total_p_frames": 31
+    }
+  },
+  "route5_cit_sideinfo_analysis": {
+    "drift_5e-04": {
+      "flipped_params": 168576,
+      "total_params": 1044480,
+      "boundary_flip_rate_pct": 16.14,
+      "min_cit_sideinfo_bpp": 0.40248
+    },
+    "drift_2e-03": {
+      "flipped_params": 376741,
+      "total_params": 1044480,
+      "boundary_flip_rate_pct": 36.07,
+      "min_cit_sideinfo_bpp": 0.65681
+    }
+  },
+  "jetson_xavier_nx_artifacts": {
+    "private_edge_backbone_onnx": "exports/Asymmetric_DCVC-RT_v.7/edge_contextual_encoder_v7_int8qat_1080p.onnx",
+    "private_edge_backbone_mb": 8.011,
+    "localized_shared_pure_int16_pkg": "exports/Asymmetric_DCVC-RT_v.7/edge_shared_loop_v7_pure_int16_pkg.pt",
+    "localized_shared_pure_int16_mb": 18.318,
+    "trtexec_cmd": "trtexec --onnx=edge_contextual_encoder_v7_int8qat_1080p.onnx --int8 --fp16 --workspace=2048 --saveEngine=edge_enc_v7_int8.engine"
+  }
+}
