@@ -216,6 +216,7 @@ def load_asymmetric_model(ckpt_path: str, dmc_sd: Dict[str, torch.Tensor], devic
         ctx_fusion=arch.get("ctx_fusion", cfg.get("ctx_fusion", False)),
         qat_int8=arch.get("qat_int8", cfg.get("qat_int8", False)),
         det_entropy_grid=arch.get("det_entropy_grid", cfg.get("det_entropy_grid", False)),
+        sem_single_scale=arch.get("sem_single_scale", cfg.get("sem_single_scale", False)),
     )
     model.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
     model.load_student_state_dict(sd)

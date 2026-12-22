@@ -150,15 +150,25 @@ def run_v5_crossplatform_test(
                 params = model.cloud_decoder._snap_params_det(
                     model.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t_ent)
                 )
-                y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat_enc = model.cloud_decoder.compress_prior_2x(
-                    y, params, model.cloud_decoder._spatial_prior_callable()
-                )
-                light_next = model.edge_encoder.update_light_state(y_hat_enc, ctx_edge, qp=curr_qp)
-                model.cloud_decoder.entropy_coder.reset()
-                model.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, curr_qp)
-                model.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
-                model.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
-                model.cloud_decoder.entropy_coder.flush()
+                if model.cloud_decoder.sem_single_scale:
+                    y_q_all, s_all, y_hat_enc = model.cloud_decoder.compress_prior_sem_single_scale(
+                        y, params, model.cloud_decoder._spatial_prior_callable()
+                    )
+                    light_next = model.edge_encoder.update_light_state(y_hat_enc, ctx_edge, qp=curr_qp)
+                    model.cloud_decoder.entropy_coder.reset()
+                    model.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, curr_qp)
+                    model.cloud_decoder.gaussian_encoder.encode_y(y_q_all, s_all)
+                    model.cloud_decoder.entropy_coder.flush()
+                else:
+                    y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat_enc = model.cloud_decoder.compress_prior_2x(
+                        y, params, model.cloud_decoder._spatial_prior_callable()
+                    )
+                    light_next = model.edge_encoder.update_light_state(y_hat_enc, ctx_edge, qp=curr_qp)
+                    model.cloud_decoder.entropy_coder.reset()
+                    model.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, curr_qp)
+                    model.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
+                    model.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
+                    model.cloud_decoder.entropy_coder.flush()
                 bit_stream = model.cloud_decoder.entropy_coder.get_encoded_stream()
                 model.add_enc_ref_frame(light_next, None)
 

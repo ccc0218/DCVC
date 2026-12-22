@@ -847,12 +847,13 @@ def main() -> None:
         ctx_fusion = arch_cfg.get("ctx_fusion", cfg.get("ctx_fusion", False))
         qat_int8 = arch_cfg.get("qat_int8", cfg.get("qat_int8", False))
         det_ent = arch_cfg.get("det_entropy_grid", cfg.get("det_entropy_grid", False))
+        sem_ss = arch_cfg.get("sem_single_scale", cfg.get("sem_single_scale", False))
         print(
             f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
             f"refine={ref_mode}({ref_ch}ch x{ref_blk}), light_dpb={light_dpb} "
             f"(upd={light_upd_blk}, fe1={fe_p1_blk}, fe2={fe_p2_blk}, gated={gated_dpb}, dilated={dilated_fe}), "
             f"pretrained_ee={pretrained_ee}, ctx_fusion={ctx_fusion}, "
-            f"qat_int8={qat_int8}, det_entropy_grid={det_ent}"
+            f"qat_int8={qat_int8}, det_entropy_grid={det_ent}, sem_single_scale={sem_ss}"
         )
         student = AsymmetricDCVC(
             channel_scale=ch_scale,
@@ -870,6 +871,7 @@ def main() -> None:
             ctx_fusion=ctx_fusion,
             qat_int8=qat_int8,
             det_entropy_grid=det_ent,
+            sem_single_scale=sem_ss,
         )
         student.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
         student.load_student_state_dict(student_sd)

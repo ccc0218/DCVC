@@ -245,6 +245,11 @@ def parse_args() -> argparse.Namespace:
         help="Enable v.4 Cross-Platform Deterministic INT16/64-Scale Entropy Boundary (DCVC-RT Sec.4.5 + MLVC).",
     )
     parser.add_argument(
+        "--sem_single_scale",
+        action="store_true",
+        help="Enable v.7 DCVC-UF Streamlined Entropy Model (Single-Step Scale + 2-Step Progressive Mean, 1 rANS call).",
+    )
+    parser.add_argument(
         "--grad_accum",
         type=int,
         default=1,
@@ -864,6 +869,7 @@ def build_models(
         ctx_fusion=args.ctx_fusion,
         qat_int8=args.qat_int8,
         det_entropy_grid=args.det_entropy_grid,
+        sem_single_scale=args.sem_single_scale,
     )
 
     state_dict = None

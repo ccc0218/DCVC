@@ -958,6 +958,7 @@ class CloudDecoder(CompressionModel):
         unfreeze_cloud: bool = False,
         ctx_fusion: bool = False,
         edge_ctx_channels: int = 128,
+        sem_single_scale: bool = False,
     ):
         super().__init__(z_channel=g_ch_z, extra_qp=extra_qp)
         assert refine_mode in ("pixel", "feature", "wca_large"), f"Invalid refine_mode: {refine_mode}"
@@ -966,6 +967,7 @@ class CloudDecoder(CompressionModel):
         self.unfreeze_cloud = False
         self.ctx_fusion_enabled = bool(ctx_fusion)
         self.edge_ctx_channels = int(edge_ctx_channels)
+        self.sem_single_scale = bool(sem_single_scale)
         self.det_boundary: Optional[DeterministicBoundaryQuantizer] = None
 
         # Exact DCVC-RT pretrained architecture (excluding original `encoder` & `q_encoder`)
@@ -1323,7 +1325,8 @@ class CloudDecoder(CompressionModel):
                 scales_1_full = self.det_boundary.quantize_scale(scales_1_full)
                 means_1_full = self.det_boundary.quantize_mean(means_1_full)
             means_1 = means_1_full * mask_1
-            scales_1 = scales_1_full * mask_1
+            # DCVC-UF SEM (v.7): single-step scale estimation from params; 2-step progressive mean
+            scales_1 = (scales if self.sem_single_scale else scales_1_full) * mask_1
             y_res_1 = (y_scaled - means_1) * mask_1
             y_q_1 = _ste_round_clamp(y_res_1, -128.0, 127.0) * mask_1
             y_hat_1 = (y_q_1 + means_1) * mask_1
@@ -1453,6 +1456,36 @@ class CloudDecoder(CompressionModel):
 
         return _wrapped
 
+    def compress_prior_sem_single_scale(
+        self, y: torch.Tensor, common_params: torch.Tensor, y_spatial_prior
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """DCVC-UF Sec. 3.4 SEM: Single-step scale estimation + 2-step progressive mean."""
+        y_scaled, q_dec, scales, means = self.separate_prior_for_video_encoding(common_params, y)
+        dtype, device = y_scaled.dtype, y_scaled.device
+        B, C, H, W = y_scaled.size()
+        mask_0, mask_1 = self.get_mask_2x(B, C, H, W, dtype, device)
+        _, y_q_0, y_hat_0, s_hat_0 = self.process_with_mask(y_scaled, scales, means, mask_0)
+        cat_params = torch.cat((y_hat_0, common_params), dim=1)
+        _, means_1 = y_spatial_prior(cat_params).chunk(2, dim=1)
+        _, y_q_1, y_hat_1, s_hat_1 = self.process_with_mask(y_scaled, scales, means_1, mask_1)
+        y_hat = (y_hat_0 + y_hat_1) * q_dec
+        return (y_q_0 + y_q_1).contiguous(), (s_hat_0 + s_hat_1).contiguous(), y_hat
+
+    def decompress_prior_sem_single_scale(
+        self, common_params: torch.Tensor, y_spatial_prior
+    ) -> torch.Tensor:
+        """DCVC-UF Sec. 3.4 SEM: Consolidated single-step rANS decode + pure-GPU 2-step mean."""
+        q_dec, scales, means = self.separate_prior_for_video_decoding(common_params)
+        dtype, device = means.dtype, means.device
+        B, C, H, W = means.size()
+        mask_0, mask_1 = self.get_mask_2x(B, C, H, W, dtype, device)
+        y_q_all = self.gaussian_encoder.decode_and_get_y(scales.clone(), dtype, device)
+        y_hat_0 = (y_q_all + means) * mask_0
+        cat_params = torch.cat((y_hat_0, common_params), dim=1)
+        _, means_1 = y_spatial_prior(cat_params).chunk(2, dim=1)
+        y_hat_1 = (y_q_all + means_1) * mask_1
+        return (y_hat_0 + y_hat_1) * q_dec
+
     @torch.no_grad()
     def decompress(
         self,
@@ -1484,12 +1517,14 @@ class CloudDecoder(CompressionModel):
 
             z_hat = self.bit_estimator_z.get_z(z_size, device, dtype)
             params = self._snap_params_det(self.res_prior_param_decoder(z_hat, ctx_t_ent))
-            infos = self.decompress_prior_2x_part1(params)
-
             ctx = self.feature_extractor.forward_part2(c1)
             if self.ctx_fusion is not None and external_ctx_edge is not None:
                 ctx = self.ctx_fusion(ctx, external_ctx_edge.to(device=device, dtype=dtype))
-            y_hat = self.decompress_prior_2x_part2(params, self._spatial_prior_callable(), infos)
+            if self.sem_single_scale:
+                y_hat = self.decompress_prior_sem_single_scale(params, self._spatial_prior_callable())
+            else:
+                infos = self.decompress_prior_2x_part1(params)
+                y_hat = self.decompress_prior_2x_part2(params, self._spatial_prior_callable(), infos)
 
             if self.refine_mode == "wca_large":
                 dec_feature = self.decoder(y_hat, ctx, q_decoder)
@@ -1556,6 +1591,7 @@ class AsymmetricDCVC(nn.Module):
         ctx_fusion: bool = False,
         qat_int8: bool = False,
         det_entropy_grid: bool = False,
+        sem_single_scale: bool = False,
     ):
         super().__init__()
         self.channel_scale = channel_scale
@@ -1573,6 +1609,7 @@ class AsymmetricDCVC(nn.Module):
         self.ctx_fusion = bool(ctx_fusion)
         self.qat_int8 = bool(qat_int8)
         self.det_entropy_grid = bool(det_entropy_grid)
+        self.sem_single_scale = bool(sem_single_scale)
         self.edge_encoder = EdgeEncoder(
             channel_scale=channel_scale,
             y_mid_channels=y_mid_channels,
@@ -1594,6 +1631,7 @@ class AsymmetricDCVC(nn.Module):
             unfreeze_cloud=unfreeze_cloud,
             ctx_fusion=self.ctx_fusion,
             edge_ctx_channels=self.edge_encoder.ch_d_edge,
+            sem_single_scale=self.sem_single_scale,
         )
         if self.det_entropy_grid:
             self.cloud_decoder.det_boundary = DeterministicBoundaryQuantizer(
@@ -1674,6 +1712,7 @@ class AsymmetricDCVC(nn.Module):
                 "ctx_fusion": self.ctx_fusion,
                 "qat_int8": self.qat_int8,
                 "det_entropy_grid": self.det_entropy_grid,
+                "sem_single_scale": self.sem_single_scale,
             },
         }
         if self.cloud_decoder.ctx_fusion is not None:
@@ -2025,20 +2064,29 @@ class AsymmetricDCVC(nn.Module):
                 params = self.cloud_decoder._snap_params_det(
                     self.cloud_decoder.res_prior_param_decoder(z_hat, ctx_t_ent)
                 )
-                y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
-                    y, params, self.cloud_decoder._spatial_prior_callable()
-                )
-
-                # Lightweight Edge state update (ZERO heavy CloudDecoder calls!)
-                light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge, qp=qp)
-
-                # rANS Bitstream Encoding
-                self.cloud_decoder.entropy_coder.reset()
-                self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
-                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
-                self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
-                self.cloud_decoder.entropy_coder.flush()
-                bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
+                if self.cloud_decoder.sem_single_scale:
+                    y_q_all, s_all, y_hat = self.cloud_decoder.compress_prior_sem_single_scale(
+                        y, params, self.cloud_decoder._spatial_prior_callable()
+                    )
+                    light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge, qp=qp)
+                    self.cloud_decoder.entropy_coder.reset()
+                    self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
+                    self.cloud_decoder.gaussian_encoder.encode_y(y_q_all, s_all)
+                    self.cloud_decoder.entropy_coder.flush()
+                    bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
+                else:
+                    y_q_w_0, y_q_w_1, s_w_0, s_w_1, y_hat = self.cloud_decoder.compress_prior_2x(
+                        y, params, self.cloud_decoder._spatial_prior_callable()
+                    )
+                    # Lightweight Edge state update (ZERO heavy CloudDecoder calls!)
+                    light_next = self.edge_encoder.update_light_state(y_hat, ctx_edge, qp=qp)
+                    # rANS Bitstream Encoding
+                    self.cloud_decoder.entropy_coder.reset()
+                    self.cloud_decoder.bit_estimator_z.encode_z(z_hat_write, qp)
+                    self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_0, s_w_0)
+                    self.cloud_decoder.gaussian_encoder.encode_y(y_q_w_1, s_w_1)
+                    self.cloud_decoder.entropy_coder.flush()
+                    bit_stream = self.cloud_decoder.entropy_coder.get_encoded_stream()
 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device=device)

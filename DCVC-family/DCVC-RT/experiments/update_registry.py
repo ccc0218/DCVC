@@ -277,6 +277,26 @@ VERSION_CATALOG: List[Dict[str, Any]] = [
         "is_baseline": False,
         "notes": "零算力膨脹衝刺 5 大資料集 23 序列 96 幀全面壓贏 H.265 (<0%): 3-GOP seq=25 + 4-step BPTT + YUV(4:1:1)+RGB 對齊評測指標 + 完整 Jetson Xavier NX 部署套件",
     },
+    {
+        "version": "Asymmetric_DCVC-RT_v.7",
+        "date": "2026-12-22",
+        "status": "Queued (等待 NVML 重啟即跑)",
+        "base_model": "Asymmetric_DCVC-RT_v.5.1 + DCVC-UF SEM",
+        "edge_arch": "v.5 最優邊端主幹 (99.15G / 5.95 TOPS << 21 TOPS, LSQ INT8 QAT) + DCVC-UF 單步尺度熵模型 SEM (σ 單步解耦, rANS 同步次數減半)",
+        "cloud_arch": "路線 2+3+6 終極融合: 局部共享路徑 Pure-INT16 (96 Conv, 單一 σ 確定性邊界) + 64 階對數域尺度 LUT + CloudDecoder FP32 + WCA-Large (418.78G)",
+        "freeze_policy": "承續 v.5.1_stage3_best 暖啟動: 3-GOP seq=25 + 4-Step BPTT + SEM σ 單步解耦微調 (3 Ep) + LSQ INT8 QAT",
+        "loss_and_train": "S3-SEM: DMCI+層級λ(curr_qp)+0.65*YUV(4:1:1)+0.35*RGB+4-step BPTT+SEM Single-Step Scale (3 Ep, seq=25)",
+        "dataset_epochs": "BVI-DVC(x4)/BVI-AOM(x4)/Vimeo-32(x1) (seq=25, 3 Ep; 累計 9 Ep 長序列 QAT)",
+        "train_hours": "Queued",
+        "ckpt_path": "checkpoints/Asymmetric_DCVC-RT_v.7/Asymmetric_DCVC-RT_v.7_stage3_best.pth",
+        "artifact_dir": "experiments/Asymmetric_DCVC-RT_v.7/",
+        "git_ref": "branch: asymmetric-dcvc (v.7)",
+        "benchmark_json": EXP_DIR / "Asymmetric_DCVC-RT_v.7" / "Asymmetric_DCVC-RT_v.7_benchmark_results.json",
+        "stage3_log": EXP_DIR / "Asymmetric_DCVC-RT_v.7" / "Asymmetric_DCVC-RT_v.7_train_log_stage3.json",
+        "json_key": "asymmetric_dcvc_fp16_enc",
+        "is_baseline": False,
+        "notes": "融合 DCVC-UF Sec.3.4 單步 σ 熵解耦 (SEM) + 路線 2+3+6 跨平台引擎: 單次 rANS 讀寫減半 Xavier NX 同步延遲，同時維持 5.95 TOPS 與 0/31 跨平台零誤差",
+    },
 ]
 
 ROADMAP_ROWS = [
