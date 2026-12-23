@@ -613,15 +613,16 @@ def save_rd_curve(
         markersize=7,
         label="AsymmetricDCVC (FP16 EdgeEnc -> FP32 CloudDec + Refine)",
     )
-    plt.plot(
-        r_asym,
-        p_asym_raw,
-        "^--",
-        linewidth=1.5,
-        markersize=6,
-        alpha=0.8,
-        label="AsymmetricDCVC (w/o RefinementNet)",
-    )
+    if any(abs(a - b) > 1e-4 for a, b in zip(p_asym, p_asym_raw)):
+        plt.plot(
+            r_asym,
+            p_asym_raw,
+            "^--",
+            linewidth=1.5,
+            markersize=6,
+            alpha=0.8,
+            label="AsymmetricDCVC (w/o RefinementNet)",
+        )
 
     for x in orig_results:
         plt.annotate(f"QP{x['qp']}", (x["bpp"], x["psnr_db"]), textcoords="offset points", xytext=(4, 6), fontsize=8)
@@ -848,11 +849,12 @@ def main() -> None:
         qat_int8 = arch_cfg.get("qat_int8", cfg.get("qat_int8", False))
         det_ent = arch_cfg.get("det_entropy_grid", cfg.get("det_entropy_grid", False))
         sem_ss = arch_cfg.get("sem_single_scale", cfg.get("sem_single_scale", False))
+        pretrained_el = arch_cfg.get("pretrained_edge_loop", cfg.get("pretrained_edge_loop", False))
         print(
             f"[Benchmark] Detected arch: ch_scale={ch_scale}, y_mid={y_mid}, "
             f"refine={ref_mode}({ref_ch}ch x{ref_blk}), light_dpb={light_dpb} "
             f"(upd={light_upd_blk}, fe1={fe_p1_blk}, fe2={fe_p2_blk}, gated={gated_dpb}, dilated={dilated_fe}), "
-            f"pretrained_ee={pretrained_ee}, ctx_fusion={ctx_fusion}, "
+            f"pretrained_ee={pretrained_ee}, pretrained_el={pretrained_el}, ctx_fusion={ctx_fusion}, "
             f"qat_int8={qat_int8}, det_entropy_grid={det_ent}, sem_single_scale={sem_ss}"
         )
         student = AsymmetricDCVC(
@@ -872,6 +874,7 @@ def main() -> None:
             qat_int8=qat_int8,
             det_entropy_grid=det_ent,
             sem_single_scale=sem_ss,
+            pretrained_edge_loop=pretrained_el,
         )
         student.load_pretrained_dmc(dmc_sd, warm_start_qp=True)
         student.load_student_state_dict(student_sd)

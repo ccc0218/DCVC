@@ -159,9 +159,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--refine_mode",
         type=str,
-        choices=["pixel", "feature", "wca_large"],
+        choices=["pixel", "feature", "wca_large", "super_ltr"],
         default="pixel",
-        help="Refinement mode: 'pixel' (v.1), 'feature' (v.2), or 'wca_large' (v.3 Cloud WCA-4 + 6x NAFBlock).",
+        help="Refinement mode: 'pixel' (v.1), 'feature' (v.2), 'wca_large' (v.3-v.7), or 'super_ltr' (v.8 DualRef-WCA+1/4 Detail).",
     )
     parser.add_argument(
         "--light_dpb",
@@ -190,6 +190,23 @@ def parse_args() -> argparse.Namespace:
         "--pretrained_edge_enc",
         action="store_true",
         help="v.5: Keep full pretrained 256-ch DCVC-RT Encoder (59.85G) on Edge + 128->256 ctx_up.",
+    )
+    parser.add_argument(
+        "--pretrained_edge_loop",
+        action="store_true",
+        help="v.8: Full 256-ch Pretrained-Subspace Structured-Depth Edge Loop (FE 2+2 + Enc 3 + StateDec 1).",
+    )
+    parser.add_argument(
+        "--kd_state_weight",
+        type=float,
+        default=0.0,
+        help="v.8 Stage 1: State-feature alignment KD weight MSE(light_feature, teacher_feature).",
+    )
+    parser.add_argument(
+        "--int16_range_reg",
+        type=float,
+        default=0.0,
+        help="v.8 Stage 2/3: Activation range regularization keeping shared loop within Pure-INT16 [-48, 48] safe margin.",
     )
     parser.add_argument(
         "--gated_light_dpb",
@@ -639,6 +656,8 @@ def run_train_step(
     hierarchical_qp: bool = False,
     train_refresh_prob: float = 0.0,
     bptt_steps: int = 2,
+    kd_state_weight: float = 0.0,
+    int16_range_reg: float = 0.0,
 ) -> Tuple[torch.Tensor, dict]:
     """Execute one multi-frame forward + loss computation for Stage 1, 2, or 3.
 
@@ -666,6 +685,7 @@ def run_train_step(
     light_ref_frame: Optional[torch.Tensor] = init_frame
     light_ref_feature: Optional[torch.Tensor] = None
     prev_cloud_feat: Optional[torch.Tensor] = None
+    anchor_cloud_feat: Optional[torch.Tensor] = None
     prev_x_hat: Optional[torch.Tensor] = init_frame
     num_p_frames = T - 1
 
@@ -691,11 +711,13 @@ def run_train_step(
         if do_mid_refresh and t == refresh_t and prev_x_hat is not None:
             ref_frame = prev_x_hat.detach().clamp(0.0, 1.0)
             ref_feature = None
+            anchor_cloud_feat = None
 
         # Ground-truth Teacher latent & ctx_t (Stage 1 only) in float32
         y_teacher = None
         ctx_teacher = None
         ctx_t_teacher = None
+        feat_teacher = None
         if stage == 1:
             assert teacher is not None
             t_out = teacher_encode_latent(
@@ -704,10 +726,12 @@ def run_train_step(
                 ref_frame=ref_frame,
                 ref_feature=ref_feature,
                 qp=curr_qp,
+                return_teacher_feature=(kd_state_weight > 0.0),
             )
             y_teacher = t_out["y_teacher"]
             ctx_teacher = t_out["ctx"]
             ctx_t_teacher = t_out["ctx_t"]
+            feat_teacher = t_out.get("teacher_feature", None)
 
         # Student forward: backbone in bf16 autocast, entropy model strictly in float32
         with torch.amp.autocast(
@@ -724,6 +748,7 @@ def run_train_step(
                 light_ref_frame=light_ref_frame,
                 light_ref_feature=light_ref_feature,
                 prev_cloud_feat=prev_cloud_feat,
+                anchor_cloud_feat=anchor_cloud_feat,
             )
 
         y_student = s_out["y"].float()
@@ -775,6 +800,9 @@ def run_train_step(
             if "ctx_edge_up" in s_out and ctx_teacher is not None:
                 kd_ctx_up = F.mse_loss(s_out["ctx_edge_up"].float(), ctx_teacher.float())
                 step_loss = step_loss + 1.0 * kd_ctx_up
+            if kd_state_weight > 0.0 and "light_feature" in s_out and feat_teacher is not None:
+                kd_state = F.mse_loss(s_out["light_feature"].float(), feat_teacher.float())
+                step_loss = step_loss + float(kd_state_weight) * kd_state
             if kd_bpp_weight > 0.0:
                 step_loss = step_loss + float(kd_bpp_weight) * bpp
             metrics["kd_y"] += kd_y.item()
@@ -798,6 +826,13 @@ def run_train_step(
                     s_out["ctx_t_light"].float(),
                     s_out["ctx_t_cloud"].detach().float(),
                 )
+            if int16_range_reg > 0.0:
+                reg = torch.zeros((), device=device, dtype=torch.float32)
+                if "ctx_t_light" in s_out:
+                    reg = reg + F.relu(s_out["ctx_t_light"].float().abs() - 48.0).pow(2).mean()
+                if "light_feature" in s_out:
+                    reg = reg + F.relu(s_out["light_feature"].float().abs() - 48.0).pow(2).mean()
+                step_loss = step_loss + float(int16_range_reg) * reg
 
         total_loss = total_loss + frame_weights[t - 1] * step_loss
         metrics["mse_x"] += mse_x.item()
@@ -815,6 +850,8 @@ def run_train_step(
             ref_feature = s_out["feature"].detach().float()
             prev_cloud_feat = s_out["refined_feature"].detach().float()
         prev_x_hat = x_hat.detach().float()
+        if "anchor_feature" in s_out:
+            anchor_cloud_feat = s_out["anchor_feature"].detach().float()
 
         # Advance Edge Light DPB (multi-step unrolled grad for EdgeLightStateUpdater)
         if "light_feature" in s_out:
@@ -870,6 +907,7 @@ def build_models(
         qat_int8=args.qat_int8,
         det_entropy_grid=args.det_entropy_grid,
         sem_single_scale=args.sem_single_scale,
+        pretrained_edge_loop=args.pretrained_edge_loop,
     )
 
     state_dict = None
@@ -957,6 +995,8 @@ def run_training_sanity_check(args: argparse.Namespace, device: torch.device) ->
             rgb_loss_weight=args.rgb_loss_weight,
             kd_bpp_weight=(args.kd_bpp_weight if stg == 1 else 0.0),
             ctx_align_weight=(args.ctx_align_weight if stg >= 2 else 0.0),
+            kd_state_weight=(args.kd_state_weight if stg == 1 else 0.0),
+            int16_range_reg=(args.int16_range_reg if stg >= 2 else 0.0),
         )
         loss.backward()
 
@@ -1100,6 +1140,8 @@ def main() -> None:
                 hierarchical_qp=args.hierarchical_qp,
                 train_refresh_prob=(args.train_refresh_prob if args.stage >= 2 else 0.0),
                 bptt_steps=args.bptt_steps,
+                kd_state_weight=(args.kd_state_weight if args.stage == 1 else 0.0),
+                int16_range_reg=(args.int16_range_reg if args.stage >= 2 else 0.0),
             )
             (loss / grad_accum).backward()
 
@@ -1156,6 +1198,7 @@ def main() -> None:
                 "fe_part1_blocks": student.fe_part1_blocks,
                 "fe_part2_blocks": student.fe_part2_blocks,
                 "pretrained_edge_enc": student.pretrained_edge_enc,
+                "pretrained_edge_loop": student.pretrained_edge_loop,
                 "ctx_fusion": student.ctx_fusion,
                 "qat_int8": student.qat_int8,
                 "det_entropy_grid": student.det_entropy_grid,
