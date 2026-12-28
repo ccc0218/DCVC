@@ -230,6 +230,11 @@ class _CloudDecoderFullWrapper(nn.Module):
             ctx = self.cloud_decoder.ctx_fusion(ctx, dummy_ctx_edge)
         feat = self.cloud_decoder.decoder.forward_torch(y_hat, ctx, q_dec)
         ref_mode = getattr(self.cloud_decoder, "refine_mode", "pixel")
+        if ref_mode == "super_ltr":
+            if self.include_refinement:
+                feat, detail_delta = self.cloud_decoder.refinement_net(feat, self.qp)
+                return self.cloud_decoder.recon_generation_net.forward_torch(feat, q_rec) + detail_delta
+            return self.cloud_decoder.recon_generation_net.forward_torch(feat, q_rec)
         if ref_mode in ("feature", "wca_large"):
             if self.include_refinement:
                 feat = self.cloud_decoder.refinement_net(feat, self.qp)
@@ -390,7 +395,7 @@ def run_complexity_profile(
         if not n.startswith("refinement_net.")
     )
 
-    if getattr(student_f32.cloud_decoder, "refine_mode", "pixel") in ("feature", "wca_large"):
+    if getattr(student_f32.cloud_decoder, "refine_mode", "pixel") in ("feature", "wca_large", "super_ltr"):
         feat_ref_in = torch.randn((1, g_ch_d, h_pad // 8, w_pad // 8), device=device, dtype=torch.float32)
         m_refine, p_refine, _ = profile_module_macs_params(
             student_f32.cloud_decoder.refinement_net, (feat_ref_in, qp)

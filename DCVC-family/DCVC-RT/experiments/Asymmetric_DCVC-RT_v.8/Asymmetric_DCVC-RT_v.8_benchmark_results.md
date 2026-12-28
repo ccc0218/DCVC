@@ -1,0 +1,51 @@
+# AsymmetricDCVC vs. Official DCVC-RT 基準測試報告（Kimono 1920×1080, 32 Frames）
+
+## 1. 測試環境與設定
+- **測試 GPU**：NVIDIA GeForce RTX 5090
+- **PyTorch / CUDA**：`2.9.0.dev20250820+cu128` / CUDA `12.8`
+- **測試序列**：`/workspace/G/Jem_Test_Sequence/ClassB/Kimono_1920x1080_24.yuv`（`1920x1080`, YUV420, 前 `32` 幀, `intra_period=-1`, `reset_interval=32`）
+- **Student 權重**：`./checkpoints/Asymmetric_DCVC-RT_v.8/Asymmetric_DCVC-RT_v.8_stage3_best.pth`
+- **跨精度設定**：`AsymmetricDCVC` 啟用 `--fp16_encoder`（`EdgeEncoder` 為 `float16`，Entropy Model 與 `CloudDecoder + RefinementNet` 嚴格保持 `float32`）
+
+## 2. 1920×1080 模型複雜度與非對稱算力比
+
+| 模組 | Params (M) | GMACs | GFLOPs |
+|---|---:|---:|---:|
+| Original DCVC-RT Encoder (Full: FE + Enc) | 5.812 | 181.77 | 363.55 |
+| **AsymmetricDCVC EdgeEncoder (Full: EdgeFE + EdgeEnc)** | **6.789** | **147.40** | **294.79** |
+| **CloudDecoder + RefinementNet (Total)** | **24.367** | **541.24** | **1082.47** |
+
+- **EdgeEncoder MACs 下降比例（Full Path）**：**18.91%**（Contextual Encoder 單獨下降 **0.00%**）
+- **非對稱算力比（Cloud / Edge MACs）**：**3.67x**
+
+## 3. Kimono 1080p 多 QP 位元流壓縮效能對照（QP = 16, 32, 48, 63）
+
+### 3.1 AsymmetricDCVC（跨精度：FP16 EdgeEncoder → FP32 CloudDecoder + RefinementNet）
+
+| QP | Bitstream (Bytes) | bpp | YUV PSNR (dB) | Raw Dec PSNR (dB) | Refine Gain (dB) | Encoder FPS | Decoder FPS | Max \|Δy_hat\| |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 151383 | 0.01825 | 36.88 | 36.80 | +0.08 | 42.55 | 19.67 | 0.0e+00 |
+| 32 | 298156 | 0.03595 | 39.22 | 39.13 | +0.09 | 43.17 | 19.40 | 0.0e+00 |
+| 48 | 579390 | 0.06985 | 41.15 | 41.00 | +0.14 | 41.82 | 19.10 | 0.0e+00 |
+| 63 | 1036398 | 0.12495 | 42.35 | 42.18 | +0.17 | 41.53 | 18.86 | 0.0e+00 |
+
+### 3.2 Official DCVC-RT Baseline（FP32 PyTorch 同基準對照）
+
+| QP | Bitstream (Bytes) | bpp | YUV PSNR (dB) | PSNR-Y (dB) | Encoder FPS | Decoder FPS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 49255 | 0.00594 | 34.89 | 33.02 | 44.88 | 39.21 |
+| 32 | 123325 | 0.01487 | 37.64 | 36.30 | 44.93 | 39.20 |
+| 48 | 291427 | 0.03514 | 40.25 | 39.35 | 44.90 | 39.10 |
+| 63 | 636138 | 0.07669 | 42.27 | 41.59 | 44.90 | 39.11 |
+
+### 3.3 綜合比較摘要
+- **跨精度位元流穩定性**：4 組 QP（16, 32, 48, 63）全數零崩潰，解碼端與編碼端 `max |Δy_hat| = 0.0e+00`（100% bit-exact）。
+- **平均編碼端速度（RTX 5090）**：AsymmetricDCVC `42.26 FPS` vs. Official DCVC-RT `44.90 FPS`（加速比 `0.94x`）。
+- **平均解碼端速度（RTX 5090）**：AsymmetricDCVC `19.26 FPS` vs. Official DCVC-RT `39.16 FPS`。
+- **RefinementNet 平均畫質增益**：`+0.12 dB`。
+- **BD-Rate（相對於原版 DCVC-RT）**：`+46.61%`
+- **BD-PSNR（相對於原版 DCVC-RT）**：`-1.09 dB`
+
+## 4. 視覺化與重建影像輸出
+- **RD 曲線圖**：`./experiments/Asymmetric_DCVC-RT_v.8/Asymmetric_DCVC-RT_v.8_rd_curve_kimono.png`
+- **重建影像與細節放大對照圖（Frame 16, QP=32）**：`./experiments/Asymmetric_DCVC-RT_v.8/visuals/Asymmetric_DCVC-RT_v.8_visual_comparison_kimono_f16_q32.png`
