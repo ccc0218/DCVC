@@ -450,13 +450,17 @@ class VideoSequenceDataset(Dataset):
             # Repeat last frame if folder only has 2 frames and seq_len > 2
             chosen = list(frame_paths) + [frame_paths[-1]] * (self.seq_len - n_avail)
 
-        # Static-camera / slow-motion augmentation (teaches zero-drift on Class E / HoneyBee / BQTerrace)
+        # Static-camera / slow-motion / semi-static surveillance augmentation
+        # (teaches zero-drift & static background skipping on Class E / HoneyBee / BQTerrace / IPCam)
+        do_semi_static = False
         if self.static_prob > 0.0:
             r_aug = random.random()
-            if r_aug < self.static_prob * 0.5:
+            if r_aug < self.static_prob * 0.35:
                 chosen = [chosen[0]] * self.seq_len
-            elif r_aug < self.static_prob:
+            elif r_aug < self.static_prob * 0.65:
                 chosen = [chosen[i // 3] for i in range(self.seq_len)]
+            elif r_aug < self.static_prob:
+                do_semi_static = True
 
         # Cache identical paths to avoid redundant PNG decoding on repeated static frames
         cache = {}
@@ -482,6 +486,17 @@ class VideoSequenceDataset(Dataset):
         # Random horizontal flip consistently across all frames in clip
         if random.random() < 0.5:
             clip = torch.flip(clip, dims=[-1])
+
+        if do_semi_static and self.seq_len >= 2:
+            # Freeze 65%-85% background from frame 0 while a random foreground box moves naturally
+            cs = self.crop_size
+            box_h = random.randint(cs // 4, int(cs * 0.55))
+            box_w = random.randint(cs // 4, int(cs * 0.55))
+            y0 = random.randint(0, cs - box_h)
+            x0 = random.randint(0, cs - box_w)
+            bg = clip[0:1].expand_as(clip).clone()
+            bg[:, :, y0 : y0 + box_h, x0 : x0 + box_w] = clip[:, :, y0 : y0 + box_h, x0 : x0 + box_w]
+            clip = bg
 
         if self.colorspace == "ycbcr":
             clip = rgb2ycbcr(clip)

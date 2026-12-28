@@ -257,11 +257,13 @@ class PretrainedPrunedFeatureExtractor(nn.Module):
 
 
 class PretrainedPrunedStateDecoder(nn.Module):
-    """v.8: 256-ch Pretrained-Subspace 1-Block Edge State Decoder (~33.2 GMACs vs 67.6G).
+    """v.8 / v.8.1: 256-ch Pretrained-Subspace Edge State Decoder.
 
-    Replaces Official 3-block Decoder on Edge while staying in Microsoft's exact 256-ch
-    DPB feature manifold, warm-started directly from `DMC.decoder.{up, conv1[:num_blocks], conv2}`
-    and `DMC.q_decoder`. 100% compatible with PureInt16Conv2d cross-platform engine.
+    v.8: `num_blocks=1` (~33.2 GMACs vs 67.6G Official 3-blk).
+    v.8.1: `num_blocks=2` (~50.4 GMACs) + `gated_memory=True` Bounded Convex Memory Gate
+           `h_t = (1 - g) * prev_state + g * cand` (`g = hardsigmoid(...) in [0, 1]`,
+           bias=+1.5 warm-start + Pure-INT16 exact integer convex blend -> mathematically
+           impossible to overflow INT16 when combined with --int16_range_reg!).
     """
 
     def __init__(
@@ -270,10 +272,12 @@ class PretrainedPrunedStateDecoder(nn.Module):
         ch_d: int = g_ch_d,
         num_blocks: int = 1,
         num_qp: int = 72,
+        gated_memory: bool = False,
     ):
         super().__init__()
         self.num_blocks = max(1, int(num_blocks))
         self.ch_d = ch_d
+        self.gated_memory = bool(gated_memory)
         self.up = SubpelConv2x(ch_y, ch_d, kernel_size=3, padding=1)
         blocks = [DepthConvBlock(ch_d * 2, ch_d)]
         for _ in range(self.num_blocks - 1):
@@ -281,6 +285,12 @@ class PretrainedPrunedStateDecoder(nn.Module):
         self.conv1 = nn.Sequential(*blocks)
         self.conv2 = nn.Conv2d(ch_d, ch_d, kernel_size=1)
         self.q_light_dec = nn.Parameter(torch.ones((num_qp, ch_d, 1, 1)))
+        if self.gated_memory:
+            self.gate_conv: Optional[nn.Module] = nn.Conv2d(ch_d * 2, ch_d, kernel_size=1)
+            nn.init.zeros_(self.gate_conv.weight)
+            nn.init.constant_(self.gate_conv.bias, 1.5)
+        else:
+            self.gate_conv = None
 
     def forward(
         self,
@@ -290,11 +300,24 @@ class PretrainedPrunedStateDecoder(nn.Module):
         prev_state: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         up_feat = self.up(y_hat)
-        out = self.conv1(torch.cat((up_feat, ctx_edge), dim=1))
+        cat_in = torch.cat((up_feat, ctx_edge), dim=1)
+        out = self.conv1(cat_in)
         out = self.conv2(out)
         if qp is not None:
             q_scale = _select_q_param(self.q_light_dec, qp, out.shape[0], out.device, out.dtype)
             out = out * q_scale
+        if self.gate_conv is not None and prev_state is not None:
+            gate_raw = self.gate_conv(cat_in)
+            if isinstance(self.gate_conv, PureInt16Conv2d):
+                k_a = float(self.gate_conv.k_a)
+                g_int = torch.clamp(torch.round(F.hardsigmoid(gate_raw.double()) * k_a), 0.0, k_a)
+                p_int = torch.clamp(torch.round(prev_state.double() * k_a), -32767.0, 32767.0)
+                c_int = torch.clamp(torch.round(out.double() * k_a), -32767.0, 32767.0)
+                mix_int = torch.floor(((k_a - g_int) * p_int + g_int * c_int + (k_a // 2)) / k_a)
+                out = (torch.clamp(mix_int, -32767.0, 32767.0) / k_a).to(dtype=out.dtype)
+            else:
+                g = F.hardsigmoid(gate_raw)
+                out = (1.0 - g) * prev_state.to(dtype=out.dtype) + g * out
         return out
 
 
@@ -532,6 +555,7 @@ class EdgeEncoder(nn.Module):
                 ch_d=g_ch_d,
                 num_blocks=self.light_updater_blocks,
                 num_qp=self.num_qp,
+                gated_memory=self.gated_light_dpb,
             )
         else:
             self.feature_adaptor_i = LightweightDepthConvBlock(g_ch_src_d, ch_d_edge)
