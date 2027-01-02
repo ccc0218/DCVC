@@ -231,7 +231,7 @@ def export_jetson_onnx_v5(model: AsymmetricDCVC, out_dir: Path, tag: str = "v5")
     return str(onnx_path)
 
 
-def export_pure_int16_shared_pkg(model_int16: AsymmetricDCVC, out_dir: Path, tag: str = "v5") -> str:
+def export_pure_int16_shared_pkg(model_int16: AsymmetricDCVC, out_dir: Path, tag: str = "v5", k_w: int = 512, k_a: int = 512) -> str:
     """Export pre-quantized int16/int64 weights of the Localized Shared Path (EdgeFE + LightUpdater + Shared Entropy)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     pkg_path = out_dir / f"edge_shared_loop_{tag}_pure_int16_pkg.pt"
@@ -251,7 +251,7 @@ def export_pure_int16_shared_pkg(model_int16: AsymmetricDCVC, out_dir: Path, tag
             for k, v in mod.state_dict().items():
                 if k.endswith(".w_int") or k.endswith(".b_int") or ("q_" in k):
                     shared_sd[f"{prefix}.{k}"] = v.detach().cpu()
-    torch.save({"k_w": 512, "k_a": 512, "shared_int16_state": shared_sd}, pkg_path)
+    torch.save({"k_w": k_w, "k_a": k_a, "shared_int16_state": shared_sd}, pkg_path)
     return str(pkg_path)
 
 
@@ -326,6 +326,8 @@ def main() -> None:
     parser.add_argument("--version_name", type=str, default="Asymmetric_DCVC-RT_v.5")
     parser.add_argument("--out_dir", type=str, default="./experiments/Asymmetric_DCVC-RT_v.5")
     parser.add_argument("--export_dir", type=str, default="./exports/Asymmetric_DCVC-RT_v.5")
+    parser.add_argument("--k_w", type=int, default=512)
+    parser.add_argument("--k_a", type=int, default=512)
     args = parser.parse_args()
     ver_tag = args.version_name.split("_")[-1].replace(".", "")
 
@@ -346,13 +348,13 @@ def main() -> None:
 
     # Route 2 + Route 3: Localized Shared-Path Pure-INT16 (Entropy + Light-DPB) + Private Edge INT8 QAT / Cloud FP32
     m_int16 = load_asymmetric_model(args.v5_ckpt, dmc_sd, device)
-    n_conv = _enable_pure_int16_entropy(m_int16, k_w=512, k_a=512)
+    n_conv = _enable_pure_int16_entropy(m_int16, k_w=args.k_w, k_a=args.k_a)
     res_int16_clean = run_v5_crossplatform_test(m_int16, i_net, frames_t, raw_refs, 1920, 1080, qp=32, edge_gpu_drift_eps=0.0, entropy_fp_drift_eps=0.0)
     res_int16_arm_drift = run_v5_crossplatform_test(m_int16, i_net, frames_t, raw_refs, 1920, 1080, qp=32, edge_gpu_drift_eps=2e-3, entropy_fp_drift_eps=0.0)
 
     # Route 2 + Route 3 + Route 6 Hybrid: Localized Pure-INT16 + 64-Level Log-Domain Integer Scale LUT
     m_int16_lut = load_asymmetric_model(args.v5_ckpt, dmc_sd, device)
-    _enable_pure_int16_entropy(m_int16_lut, k_w=512, k_a=512)
+    _enable_pure_int16_entropy(m_int16_lut, k_w=args.k_w, k_a=args.k_a)
     m_int16_lut.cloud_decoder.det_boundary = DeterministicBoundaryQuantizer(
         k_ctx=512.0, k_mean=512.0, scale_min=0.05, scale_max=64.0, scale_levels=64
     ).to(device)
@@ -360,7 +362,7 @@ def main() -> None:
 
     onnx_path = export_jetson_onnx_v5(m_fp, Path(args.export_dir), tag=ver_tag)
     onnx_mb = os.path.getsize(onnx_path) / (1024 * 1024)
-    int16_pkg_path = export_pure_int16_shared_pkg(m_int16, Path(args.export_dir), tag=ver_tag)
+    int16_pkg_path = export_pure_int16_shared_pkg(m_int16, Path(args.export_dir), tag=ver_tag, k_w=args.k_w, k_a=args.k_a)
     int16_pkg_mb = os.path.getsize(int16_pkg_path) / (1024 * 1024)
 
     report = {
